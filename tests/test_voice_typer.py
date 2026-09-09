@@ -1,6 +1,9 @@
 import threading
+import queue
 import time
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 from pathlib import Path
 import sys
 
@@ -53,6 +56,8 @@ class RecordingLifecycleTests(unittest.TestCase):
     def test_processing_waits_for_last_recording_frame(self):
         app = voice_typer.VoiceTyperApp.__new__(voice_typer.VoiceTyperApp)
         app._processing_lock = threading.Lock()
+        app._shutdown = threading.Event()
+        app._cooldown_until = 0
         app.audio_frames = [b"first"]
         app._target_hwnd = 17
         app._log = lambda *_: None
@@ -74,6 +79,8 @@ class RecordingLifecycleTests(unittest.TestCase):
     def test_processing_stops_live_worker_before_transcription(self):
         app = voice_typer.VoiceTyperApp.__new__(voice_typer.VoiceTyperApp)
         app._processing_lock = threading.Lock()
+        app._shutdown = threading.Event()
+        app._cooldown_until = 0
         app.audio_frames = [b"a", b"b"]
         app._target_hwnd = 5
         app._record_thread = None
@@ -191,7 +198,8 @@ class LiveTranscriptionTests(unittest.TestCase):
         app._live_transcribe_step(live)
 
         self.assertEqual(live.texts, ["раз", "два"])
-        self.assertEqual(calls[1], sum(len(f) for f in frames[first_consumed:]) // 2)
+        window = int(np.ceil(voice_typer.LIVE_MAX_WINDOW_SECONDS * sample_rate / voice_typer.CHUNK_SIZE))
+        self.assertEqual(calls[1], sum(len(f) for f in frames[first_consumed:first_consumed + window]) // 2)
         self.assertGreater(live.consumed_frames, first_consumed)
 
     def test_worker_failure_marks_live_unusable(self):
@@ -211,6 +219,245 @@ class LiveTranscriptionTests(unittest.TestCase):
 
         self.assertTrue(live.failed)
         self.assertFalse(live.usable())
+
+
+class StabilityRegressionTests(unittest.TestCase):
+    def make_app(self):
+        app = voice_typer.VoiceTyperApp.__new__(voice_typer.VoiceTyperApp)
+        app._processing_lock = threading.Lock()
+        app._shutdown = threading.Event()
+        app._cooldown_until = 0
+        app._record_thread = None
+        app.audio_frames = [b"audio"]
+        app._target_hwnd = 17
+        app._log = lambda *_: None
+        app._ui = lambda callback: None
+        app._vad_jobs = queue.Queue()
+        return app
+
+    def test_slow_live_worker_is_not_replaced_after_timeout(self):
+        app = self.make_app()
+        release = threading.Event()
+        warned = threading.Event()
+        transcribed = threading.Event()
+        live = voice_typer._LiveTranscription(app.audio_frames)
+        live.thread = threading.Thread(target=release.wait, daemon=True)
+        live.thread.start()
+        app._log = lambda *_: warned.set()
+        app._do_transcribe = lambda *_: transcribed.set()
+        processor = threading.Thread(target=app._process_and_paste, kwargs={"live": live}, daemon=True)
+        try:
+            with patch.object(voice_typer, "LIVE_JOIN_TIMEOUT_SECONDS", 0.01):
+                processor.start()
+                self.assertTrue(warned.wait(1))
+                self.assertFalse(transcribed.is_set())
+                self.assertTrue(app._processing_lock.locked())
+                self.assertFalse(live.failed)
+                release.set()
+                processor.join(2)
+            self.assertFalse(processor.is_alive())
+            self.assertTrue(transcribed.is_set())
+            self.assertFalse(app._processing_lock.locked())
+        finally:
+            app._shutdown.set()
+            release.set()
+            processor.join(2)
+            live.thread.join(2)
+
+    def test_busy_processor_preserves_second_phrase(self):
+        app = self.make_app()
+        entered, release, second_done = threading.Event(), threading.Event(), threading.Event()
+        processed = []
+        def transcribe(frames, hwnd, live=None):
+            if frames == [b"one"]:
+                entered.set()
+                release.wait(2)
+            processed.append((frames, hwnd))
+        app._do_transcribe = transcribe
+        first = threading.Thread(target=app._process_and_paste, kwargs={"frames": [b"one"], "hwnd": 17})
+        def second_run():
+            app._process_and_paste(frames=[b"two"], hwnd=18)
+            second_done.set()
+        second = threading.Thread(target=second_run)
+        try:
+            first.start()
+            self.assertTrue(entered.wait(1))
+            second.start()
+            self.assertFalse(second_done.wait(0.15))
+            release.set()
+            first.join(2)
+            second.join(2)
+            self.assertEqual(processed, [([b"one"], 17), ([b"two"], 18)])
+        finally:
+            release.set()
+            app._shutdown.set()
+            first.join(2)
+            if second.ident:
+                second.join(2)
+
+    def test_shutdown_interrupts_wait_without_starting_fallback(self):
+        app = self.make_app()
+        release = threading.Event()
+        live = voice_typer._LiveTranscription(app.audio_frames)
+        live.thread = threading.Thread(target=release.wait)
+        live.thread.start()
+        calls = []
+        app._do_transcribe = lambda *_: calls.append(True)
+        worker = threading.Thread(target=app._process_and_paste, kwargs={"live": live})
+        try:
+            worker.start()
+            app._shutdown.set()
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(calls, [])
+        finally:
+            release.set()
+            live.thread.join(1)
+            worker.join(1)
+
+    def test_live_scanner_bounds_work_and_advances_through_long_silence(self):
+        app = self.make_app()
+        seen = []
+        app._local_speech_segments = lambda waveform: seen.append(waveform.size) or []
+        block = bytes(voice_typer.CHUNK_SIZE * 2)
+        frames = [block] * (voice_typer.SAMPLE_RATE * 320 // voice_typer.CHUNK_SIZE)
+        live = voice_typer._LiveTranscription(frames)
+        for _ in range(20):
+            app._live_transcribe_step(live)
+        self.assertGreater(live.consumed_frames * voice_typer.CHUNK_SIZE / voice_typer.SAMPLE_RATE, 300)
+        self.assertLessEqual(max(seen), voice_typer.SAMPLE_RATE * 30 + voice_typer.CHUNK_SIZE)
+        self.assertLessEqual(len(seen), 16)
+
+    def test_leading_silence_does_not_pin_live_window(self):
+        app = self.make_app()
+        rate = voice_typer.SAMPLE_RATE
+        frames = _frames_from_pcm(np.zeros(rate * 120, dtype=np.int16).tobytes())
+        live = voice_typer._LiveTranscription(frames)
+        def segments(waveform):
+            start = max(0, 12 * rate - live.consumed_frames * voice_typer.CHUNK_SIZE)
+            end = min(start + 22 * rate, waveform.size)
+            return [(start, end)]
+        app._local_speech_segments = segments
+        app._local_model = SimpleNamespace(recognize=lambda *args, **kwargs: "речь")
+        for _ in range(10):
+            app._live_transcribe_step(live)
+        self.assertGreater(live.consumed_frames * voice_typer.CHUNK_SIZE, 90 * rate)
+        self.assertGreater(len(live.texts), 3)
+
+    def test_word_rejected_by_vad_is_checked_before_advancing(self):
+        app = self.make_app()
+        pcm = np.zeros(voice_typer.SAMPLE_RATE * 30, dtype=np.int16)
+        pcm[16000:19200] = 10000
+        app._local_speech_segments = lambda waveform: []
+        calls = []
+        app._local_model = SimpleNamespace(recognize=lambda waveform, **kwargs: calls.append(waveform.size) or "да")
+        live = voice_typer._LiveTranscription(_frames_from_pcm(pcm.tobytes()))
+        app._live_transcribe_step(live)
+        self.assertEqual(live.texts, ["да"])
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(live.consumed_frames, 0)
+
+    def test_mode_switch_never_clears_old_microphone_stop(self):
+        app = self.make_app()
+        old_stop = threading.Event()
+        app._vad_stop = old_stop
+        app._vad_thread = SimpleNamespace(is_alive=lambda: True, join=lambda timeout: None)
+        app._listener = None
+        app._key_held = False
+        app._pressed_modifiers = set()
+        app._mode = "Voice Activated"
+        seen = []
+        app._start_vad = lambda: seen.append(old_stop.is_set())
+        app._apply_mode()
+        self.assertEqual(seen, [True])
+        self.assertTrue(old_stop.is_set())
+
+    def test_vad_queue_preserves_order_and_target_windows(self):
+        app = self.make_app()
+        processed = []
+        all_done = threading.Event()
+        def transcribe(frames, hwnd, live=None):
+            processed.append((frames, hwnd))
+            if len(processed) == 20:
+                all_done.set()
+        app._do_transcribe = transcribe
+        worker = threading.Thread(target=app._process_vad_jobs)
+        try:
+            app._processing_lock.acquire()
+            worker.start()
+            for n in range(20):
+                app._vad_jobs.put(([bytes([n])], 100 + n))
+            self.assertFalse(all_done.wait(0.1))
+            app._processing_lock.release()
+            self.assertTrue(all_done.wait(2))
+            self.assertEqual(processed, [([bytes([n])], 100 + n) for n in range(20)])
+        finally:
+            app._shutdown.set()
+            worker.join(2)
+
+    def test_ptt_owns_processing_until_recording_finishes(self):
+        app = self.make_app()
+        app._hotkey_key = voice_typer.keyboard.Key.f8
+        app._hotkey_modifiers = app._pressed_modifiers = set()
+        app._key_held = False
+        app._cancel_retry = threading.Event()
+        app._user32 = SimpleNamespace(GetForegroundWindow=lambda: 17)
+        release = threading.Event()
+        done = threading.Event()
+        app._record_loop = lambda: release.wait(2)
+        app._start_live_transcription = lambda frames: None
+        app._do_transcribe = lambda *_: done.set()
+        try:
+            with patch.object(voice_typer, "_get_window_title", return_value="Test"):
+                app._on_key_press(app._hotkey_key)
+                self.assertTrue(app._processing_lock.locked())
+                original = app._record_thread
+                app._on_key_release(app._hotkey_key)
+                app._on_key_press(app._hotkey_key)
+                self.assertIs(app._record_thread, original)
+                self.assertFalse(done.is_set())
+                release.set()
+                self.assertTrue(done.wait(2))
+        finally:
+            release.set()
+            app._shutdown.set()
+            if app._record_thread:
+                app._record_thread.join(2)
+
+    def test_processing_waits_for_paste_completion(self):
+        app = self.make_app()
+        app._save_history_entry = lambda text: None
+        callbacks = queue.Queue()
+        app._ui = callbacks.put
+        completion = []
+        app._paste_pipeline = lambda text, hwnd, on_done: completion.append(on_done)
+        finished = threading.Event()
+        def run():
+            app._finish_transcription("текст", "Local", 17)
+            finished.set()
+        worker = threading.Thread(target=run)
+        try:
+            worker.start()
+            callbacks.get(timeout=1)()
+            self.assertFalse(finished.wait(0.1))
+            completion[0]()
+            self.assertTrue(finished.wait(1))
+        finally:
+            app._shutdown.set()
+            worker.join(1)
+
+    def test_clipboard_restore_precedes_next_phrase(self):
+        app = self.make_app()
+        actions, timers = [], []
+        app._user32 = SimpleNamespace(GetForegroundWindow=lambda: 17, keybd_event=lambda *args: None)
+        app.root = SimpleNamespace(after=lambda delay, callback: timers.append((delay, callback)))
+        app._set_status = lambda *args, **kwargs: None
+        app._restore_clipboard = lambda text: actions.append("restore")
+        with patch.object(voice_typer, "_get_window_title", return_value="Test"):
+            app._send_paste_keys(17, "original", lambda: actions.append("next"))
+        self.assertEqual(actions, [])
+        next(callback for delay, callback in timers if delay == 300)()
+        self.assertEqual(actions, ["restore", "next"])
 
 
 if __name__ == "__main__":

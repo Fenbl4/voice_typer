@@ -11,6 +11,7 @@ Runs in the system tray.
 import sys
 import os
 import threading
+import queue
 import io
 import wave
 import json
@@ -86,6 +87,7 @@ LIVE_POLL_SECONDS = 0.5
 LIVE_MIN_GAP_SECONDS = 1.0        # пауза короче этой считается заминкой внутри фразы, а не границей
 LIVE_TAIL_GUARD_SECONDS = 1.0     # отрезок закрыт, если после него записано хотя бы столько звука
 LIVE_JOIN_TIMEOUT_SECONDS = 30.0
+LIVE_MAX_WINDOW_SECONDS = 30.0
 SETTINGS_VERSION = 2
 
 LOCAL_MODEL_REPO = "istupakov/gigaam-v3-onnx"
@@ -559,6 +561,8 @@ class VoiceTyperApp:
         self.is_recording = False
         self._key_held = False
         self._processing_lock = threading.Lock()
+        self._vad_jobs = queue.Queue()
+        self._vad_processing_thread = None
         self.audio_frames: list[bytes] = []
         self.stream = None
         self._target_hwnd = None
@@ -1189,7 +1193,8 @@ class VoiceTyperApp:
                 pass
 
     def _ui(self, fn):
-        self.root.after(0, fn)
+        if not self._shutdown.is_set():
+            self.root.after(0, fn)
 
     def _log(self, level: str, msg: str):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -1458,7 +1463,7 @@ class VoiceTyperApp:
                     providers=["CPUExecutionProvider"],
                     sess_options=session_options,
                 )
-                long_model = model.with_vad(vad_model, **LOCAL_VAD_OPTIONS)
+                long_model = model.with_vad(vad_model, batch_size=1, **LOCAL_VAD_OPTIONS)
             except Exception as e:
                 self._log("warn", f"Local VAD unavailable: {str(e)[:300]}")
 
@@ -1495,6 +1500,8 @@ class VoiceTyperApp:
     # =====================================================================
 
     def _apply_mode(self):
+        if self._key_held:
+            self._on_key_release(self._hotkey_key)
         self._vad_stop.set()
         if self._vad_thread and self._vad_thread.is_alive():
             self._vad_thread.join(timeout=3)
@@ -1506,7 +1513,6 @@ class VoiceTyperApp:
         self._pressed_modifiers.clear()
 
         if self._mode == "Voice Activated":
-            self._vad_stop.clear()
             self._start_vad()
         else:
             self._start_hotkey_listener()
@@ -1549,7 +1555,8 @@ class VoiceTyperApp:
         if not self._processing_lock.acquire(blocking=False):
             self._cancel_retry.set()
             return
-        self._processing_lock.release()
+        # Владение передаётся обработчику при отпускании клавиши. Между записью,
+        # завершением live и вставкой не может вклиниться другая транскрипция.
 
         self._target_hwnd = self._user32.GetForegroundWindow()
         self._log("info", f"PTT start, target: {_get_window_title(self._user32, self._target_hwnd)}")
@@ -1574,9 +1581,11 @@ class VoiceTyperApp:
         self._key_held = False
         self.is_recording = False
         live, self._live = self._live, None
+        if live is not None:
+            live.stop.set()
         self._ui(lambda: self._set_status("status_processing", "#FF9800"))
         threading.Thread(
-            target=lambda: self._process_and_paste(wait_for_recording=True, live=live),
+            target=lambda: self._process_and_paste(wait_for_recording=True, live=live, lock_owned=True),
             name="VoiceTyperProcessing",
             daemon=True,
         ).start()
@@ -1586,11 +1595,29 @@ class VoiceTyperApp:
     # =====================================================================
 
     def _start_vad(self):
-        self._vad_thread = threading.Thread(target=self._vad_loop, daemon=True)
+        if self._vad_processing_thread is None or not self._vad_processing_thread.is_alive():
+            self._vad_processing_thread = threading.Thread(
+                target=self._process_vad_jobs, name="VoiceTyperVADProcessing", daemon=True,
+            )
+            self._vad_processing_thread.start()
+        # Старый поток сохраняет свой сигнал остановки при быстром переключении режима.
+        self._vad_stop = threading.Event()
+        self._vad_thread = threading.Thread(target=self._vad_loop, args=(self._vad_stop,), daemon=True)
         self._vad_thread.start()
         self._log("info", "VAD started")
 
-    def _vad_loop(self):
+    def _process_vad_jobs(self):
+        while not self._shutdown.is_set():
+            try:
+                frames, hwnd = self._vad_jobs.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                self._process_and_paste(frames=frames, hwnd=hwnd)
+            finally:
+                self._vad_jobs.task_done()
+
+    def _vad_loop(self, stop):
         try:
             stream = self.audio.open(
                 format=AUDIO_FORMAT, channels=CHANNELS,
@@ -1609,10 +1636,12 @@ class VoiceTyperApp:
         target_hwnd = None
 
         try:
-            while not self._vad_stop.is_set():
+            while not stop.is_set() and not self._shutdown.is_set():
                 try:
                     data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
                 except Exception:
+                    if stop.wait(0.1):
+                        break
                     continue
 
                 level = _rms(data)
@@ -1639,20 +1668,10 @@ class VoiceTyperApp:
                             recording = False
                             duration = time.time() - speech_start
                             if duration >= VAD_MIN_SPEECH_DURATION:
-                                # Проверить cooldown перед обработкой
-                                if time.time() < self._cooldown_until:
-                                    remaining = int(self._cooldown_until - time.time()) + 1
-                                    self._ui(lambda r=remaining: self._set_status(
-                                        "status_ready_in", "#FF9800", tray_state="processing", n=r
-                                    ))
-                                    self._log("info", f"VAD: cooldown active, {remaining}s left — skipping")
-                                else:
-                                    f_copy = frames[:]
-                                    h_copy = target_hwnd
-                                    def _process(frames_=f_copy, hwnd_=h_copy):
-                                        self._process_and_paste(frames=frames_, hwnd=hwnd_)
-                                    self._ui(lambda: self._set_status("status_processing", "#FF9800"))
-                                    threading.Thread(target=_process, daemon=True).start()
+                                # Единственный обработчик сохраняет порядок и окно каждой фразы.
+                                # Этот список больше не меняется потоком микрофона.
+                                self._vad_jobs.put((frames, target_hwnd))
+                                self._ui(lambda: self._set_status("status_processing", "#FF9800"))
                             else:
                                 self._ui(lambda: self._set_status("status_ready", "#4CAF50"))
                             frames = []
@@ -1662,6 +1681,8 @@ class VoiceTyperApp:
         finally:
             stream.stop_stream()
             stream.close()
+            if recording and frames and not self._shutdown.is_set():
+                self._vad_jobs.put((frames, target_hwnd))
 
     # =====================================================================
     # Audio recording (Push-to-Talk only)
@@ -1730,7 +1751,8 @@ class VoiceTyperApp:
     def _live_transcribe_step(self, live: "_LiveTranscription"):
         """Распознать отрезки, после которых уже записана тишина; открытый хвост остаётся на потом."""
         base = live.consumed_frames
-        pending = live.frames[base:len(live.frames)]
+        window_frames = math.ceil(LIVE_MAX_WINDOW_SECONDS * SAMPLE_RATE / CHUNK_SIZE)
+        pending = live.frames[base:base + window_frames]
         if not pending:
             return
         if sum(len(f) for f in pending) < int(LIVE_MIN_PENDING_SECONDS * SAMPLE_RATE) * 2:
@@ -1745,6 +1767,23 @@ class VoiceTyperApp:
         guard = int(LIVE_TAIL_GUARD_SECONDS * SAMPLE_RATE)
         closed = [(s, e) for s, e in segments if e <= waveform.size - guard]
         if not closed:
+            # Сдвигаем окно через ведущую тишину, сохраняя запас перед открытой речью.
+            # VAD может пропустить короткое слово: непустой по уровню звук сначала
+            # проверяем обычным ASR, как короткую диктовку, и только потом пропускаем.
+            safe_samples = min(
+                max(0, (segments[0][0] if segments else waveform.size) - guard),
+                int(LOCAL_VAD_OPTIONS["max_speech_duration_s"] * SAMPLE_RATE),
+            )
+            frame_ends = np.cumsum([len(f) for f in pending])
+            advance = int(np.searchsorted(frame_ends, safe_samples * 2, side="right"))
+            if advance and not live.stop.is_set():
+                pcm = _trim_pcm_silence(b"".join(pending[:advance]))
+                if pcm:
+                    short = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                    text = str(self._local_model.recognize(short, sample_rate=SAMPLE_RATE)).strip()
+                    if text:
+                        live.texts.append(text)
+                live.consumed_frames = base + advance
             return
 
         frame_ends = np.cumsum([len(f) for f in pending])  # байтовые границы блоков микрофона
@@ -1769,27 +1808,44 @@ class VoiceTyperApp:
     # Transcription & paste
     # =====================================================================
 
-    def _process_and_paste(self, frames=None, hwnd=None, wait_for_recording=False, live=None):
-        if not self._processing_lock.acquire(blocking=False):
-            self._log("warn", "Skipped: already processing")
-            return
+    def _wait_for_worker(self, worker, label, warn_after):
+        if worker is None or worker is threading.current_thread():
+            return True
+        deadline = time.monotonic() + warn_after
+        warned = False
+        while worker.is_alive():
+            worker.join(timeout=0.1)
+            if self._shutdown.is_set():
+                return False
+            if worker.is_alive() and not warned and time.monotonic() >= deadline:
+                self._log("warn", f"{label} is still running; waiting without starting another transcription")
+                warned = True
+        return True
+
+    def _process_and_paste(self, frames=None, hwnd=None, wait_for_recording=False, live=None, lock_owned=False):
+        if not lock_owned:
+            while not self._processing_lock.acquire(timeout=0.1):
+                if self._shutdown.is_set():
+                    return
         try:
+            if self._shutdown.is_set():
+                return
             if wait_for_recording:
-                record_thread = self._record_thread
-                if record_thread and record_thread is not threading.current_thread():
-                    record_thread.join(timeout=2)
-                    if record_thread.is_alive():
-                        self._log("warn", "Recording thread did not stop before transcription")
+                if not self._wait_for_worker(self._record_thread, "Recording worker", 2):
+                    return
             if live is not None:
                 live.stop.set()
-                if live.thread is not None and live.thread.is_alive():
-                    live.thread.join(timeout=LIVE_JOIN_TIMEOUT_SECONDS)
-                    if live.thread.is_alive():
-                        live.failed = True
-                        self._log("warn", "Live transcription did not stop, reprocessing whole recording")
+                if not self._wait_for_worker(live.thread, "Live worker", LIVE_JOIN_TIMEOUT_SECONDS):
+                    return
+            while time.time() < self._cooldown_until:
+                if self._shutdown.wait(0.1):
+                    return
             frames_to_process = list(self.audio_frames if frames is None else frames)
             target_hwnd = self._target_hwnd if hwnd is None else hwnd
             self._do_transcribe(frames_to_process, target_hwnd, live)
+        except Exception as e:
+            self._log("error", f"Transcription failed: {str(e)[:300]}")
+            self._ui(lambda: self._set_status("status_model_error", "#F44336"))
         finally:
             self._processing_lock.release()
 
@@ -1869,7 +1925,18 @@ class VoiceTyperApp:
         self._save_history_entry(text)
         self._log("info", f"Transcribed ({actual_provider}) {len(text)} chars: '{text[:60]}'")
 
-        self.root.after(0, lambda: self._paste_pipeline(text, target_hwnd))
+        pasted = threading.Event()
+        def paste():
+            try:
+                self._paste_pipeline(text, target_hwnd, on_done=pasted.set)
+            except Exception as e:
+                self._log("error", f"Paste failed: {str(e)[:300]}")
+                pasted.set()
+        self._ui(paste)
+        # Не отдаём clipboard следующей фразе до завершения предыдущей вставки.
+        while not pasted.wait(0.1):
+            if self._shutdown.is_set():
+                break
 
     def _call_local(self, pcm_bytes: bytes):
         """Локальное распознавание. None означает, что нужен запасной провайдер."""
@@ -2115,7 +2182,7 @@ class VoiceTyperApp:
             except Exception:
                 pass
 
-    def _paste_pipeline(self, text, hwnd):
+    def _paste_pipeline(self, text, hwnd, on_done=None):
         user32 = self._user32
         # Сохраняем оригинальный буфер обмена (None = clipboard пуст или не текст)
         original_clipboard = self._get_clipboard_text()
@@ -2126,7 +2193,18 @@ class VoiceTyperApp:
         except Exception as e:
             self._log("error", f"Clipboard FAILED: {e}")
             self._set_status("status_clipboard", "#F44336")
+            if on_done:
+                on_done()
             return
+
+        def send():
+            try:
+                self._send_paste_keys(hwnd, original_clipboard, on_done)
+            except Exception as e:
+                self._log("error", f"Paste keys failed: {str(e)[:300]}")
+                self._set_status("status_clipboard", "#F44336")
+                if on_done:
+                    on_done()
 
         current_fg = user32.GetForegroundWindow()
         fg_title = _get_window_title(user32, current_fg)
@@ -2138,14 +2216,14 @@ class VoiceTyperApp:
             if current_fg != hwnd:
                 result = user32.SetForegroundWindow(hwnd)
                 self._log("info", f"SetForegroundWindow: {'OK' if result else 'FAIL'}")
-                self.root.after(150, lambda: self._send_paste_keys(hwnd, original_clipboard))
+                self.root.after(150, send)
                 return
         else:
             self._log("info", "No specific target, pasting to current foreground")
 
-        self.root.after(50, lambda: self._send_paste_keys(hwnd, original_clipboard))
+        self.root.after(50, send)
 
-    def _send_paste_keys(self, hwnd, original_clipboard=None):
+    def _send_paste_keys(self, hwnd, original_clipboard=None, on_done=None):
         user32 = self._user32
         fg = user32.GetForegroundWindow()
         fg_title = _get_window_title(user32, fg)
@@ -2158,8 +2236,14 @@ class VoiceTyperApp:
 
         self._log("info", "Ctrl+V sent")
         # Восстанавливаем оригинальный буфер через 300ms (дать время Ctrl+V отработать)
-        if original_clipboard is not None:
-            self.root.after(300, lambda: self._restore_clipboard(original_clipboard))
+        def complete():
+            try:
+                if original_clipboard is not None:
+                    self._restore_clipboard(original_clipboard)
+            finally:
+                if on_done:
+                    on_done()
+        self.root.after(300, complete)
         # Pasted — кратко показываем статус, затем Ready
         self._set_status("status_pasted", "#4CAF50", tray_state="idle")
         self.root.after(1500, lambda: self._set_status("status_ready", "#4CAF50", tray_state="idle"))
