@@ -37,6 +37,10 @@ class LocalStabilityTests(unittest.TestCase):
         app._local_state_lock = threading.Lock()
         app._local_ready = threading.Event()
         app._local_state = "not_started"
+        # VOICETYPER_STABILITY_DEVICE=GPU проверяет путь видеокарты; по умолчанию процессор.
+        app._local_device = os.environ.get("VOICETYPER_STABILITY_DEVICE", vt.LOCAL_DEVICE_CPU)
+        app._local_loaded_device = ""
+        app._local_loader_busy = True
         app._provider = vt.LOCAL_PROVIDER
         app._groq_client = app._gemini_client = None
         app.audio = SimpleNamespace(get_sample_size=lambda _: 2)

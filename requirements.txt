@@ -3,7 +3,10 @@ PyAudio>=0.2.14
 pynput>=1.7.6
 google-genai>=1.63.0
 groq>=1.2.0
-onnx-asr[cpu]==0.12.0
+onnx-asr==0.12.0
+# DirectML-сборка включает и процессорный путь; обычный onnxruntime перед установкой удалить,
+# два пакета делят один модуль onnxruntime.
+onnxruntime-directml==1.24.4
 pyperclip>=1.9.0
 PyAutoGUI>=0.9.54
 pystray>=0.19.5

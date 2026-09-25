@@ -72,6 +72,20 @@ LOCAL_MODEL_WAIT_SECONDS = 2.0
 # Замер 2026-09-02 на 340 с речи: 4 потока распознают так же быстро, как 8 (14.8 с против 15.5 с),
 # а без спин-ожидания свободные ядра не крутятся вхолостую между запусками модели.
 LOCAL_ASR_THREADS = 4
+# Устройство локального распознавания. На видеокарте (DirectML) работает только кодировщик — основной
+# объём вычислений; декодер RNN-T вызывается на каждый токен, и мелкие вызовы на видеокарте медленнее.
+# Замер 2026-09-25 (Ryzen 7 1700 под нагрузкой, RTX 3070 Ti), 22 с речи: процессор 3.0-4.2 с,
+# всё на DirectML 1.4 с, кодировщик на DirectML + декодер на процессоре 0.7 с, текст тот же.
+LOCAL_DEVICE_GPU = "GPU"
+LOCAL_DEVICE_CPU = "CPU"
+LOCAL_DEVICES = [LOCAL_DEVICE_GPU, LOCAL_DEVICE_CPU]
+DEFAULT_LOCAL_DEVICE = LOCAL_DEVICE_GPU
+LOCAL_GPU_PROVIDER = "DmlExecutionProvider"
+# DirectML быстро считает только ту длину входа, которую кодировщик увидел первой; любая другая
+# длина шла ~0.6-0.9 с. Поэтому признаки дополняются нулями до одной длины (23 с по 10 мс с запасом),
+# а истинная длина передаётся кодировщику как раньше. Замер 2026-09-25: фразы 1.6-22 с за 0.2-0.6 с,
+# 8 из 9 текстов совпали с процессором дословно, 1 отличался точкой вместо запятой.
+LOCAL_GPU_FEATURE_FRAMES = 2304
 LOCAL_VAD_OPTIONS = {
     "max_speech_duration_s": 22.0,
     "min_speech_duration_ms": 250.0,
@@ -182,6 +196,7 @@ UI_STRINGS = {
         "mode_lbl": "Mode:",
         "provider_lbl": "Provider:",
         "model_lbl": "Model:",
+        "device_lbl": "Device:", "device_gpu": "GPU", "device_cpu": "CPU",
         "hotkey_lbl": "Hotkey:", "hotkey_change": "⌨ Change",
         "language_lbl": "Language:",
         "autostart_chk": "Start with Windows",
@@ -205,6 +220,7 @@ UI_STRINGS = {
         "status_model_loading": "Preparing local speech model...",
         "status_model_error": "Local speech model error",
         "status_fallback": "Local model unavailable. Using {provider}...",
+        "status_gpu_fallback": "GPU unavailable, using CPU",
         "local_key_hint": "No API key needed",
         "capture_prompt": "Press keys...",
         "no_history": "No transcriptions yet.",
@@ -218,6 +234,7 @@ UI_STRINGS = {
         "mode_lbl": "Режим:",
         "provider_lbl": "Провайдер:",
         "model_lbl": "Модель:",
+        "device_lbl": "Устройство:", "device_gpu": "Видеокарта", "device_cpu": "Процессор",
         "hotkey_lbl": "Хоткей:", "hotkey_change": "⌨ Изменить",
         "language_lbl": "Язык:",
         "autostart_chk": "Запуск с Windows",
@@ -241,6 +258,7 @@ UI_STRINGS = {
         "status_model_loading": "Подготовка локальной модели...",
         "status_model_error": "Ошибка локальной модели",
         "status_fallback": "Локальная модель недоступна. Используется {provider}...",
+        "status_gpu_fallback": "Видеокарта недоступна, работает процессор",
         "local_key_hint": "API ключ не нужен",
         "capture_prompt": "Нажмите...",
         "no_history": "Записей пока нет.",
@@ -254,6 +272,7 @@ UI_STRINGS = {
         "mode_lbl": "Режим:",
         "provider_lbl": "Провайдер:",
         "model_lbl": "Модель:",
+        "device_lbl": "Пристрій:", "device_gpu": "Відеокарта", "device_cpu": "Процесор",
         "hotkey_lbl": "Хоткей:", "hotkey_change": "⌨ Змінити",
         "language_lbl": "Мова:",
         "autostart_chk": "Запуск з Windows",
@@ -277,6 +296,7 @@ UI_STRINGS = {
         "status_model_loading": "Підготовка локальної моделі...",
         "status_model_error": "Помилка локальної моделі",
         "status_fallback": "Локальна модель недоступна. Використовується {provider}...",
+        "status_gpu_fallback": "Відеокарта недоступна, працює процесор",
         "local_key_hint": "API ключ не потрібен",
         "capture_prompt": "Натисніть...",
         "no_history": "Записів поки немає.",
@@ -466,6 +486,24 @@ def _merge_close_segments(segments, min_gap: int, max_length: int) -> list:
     return merged
 
 
+def _pad_encoder_input(asr, frames: int):
+    """Дополнять признаки нулями до frames кадров; истинная длина уходит кодировщику без изменений.
+
+    Выход кодировщика обрезается по истинной длине, поэтому декодер не видит дополненных кадров.
+    Вход длиннее frames (записи до 23 с в него укладываются) идёт как есть — медленнее, но верно.
+    """
+    encode = asr._encode
+
+    def padded(features, features_lens):
+        missing = frames - features.shape[-1]
+        if missing > 0:
+            features = np.pad(features, ((0, 0), (0, 0), (0, missing)))
+        encoder_out, encoder_lens = encode(features, features_lens)
+        return encoder_out[:, : int(encoder_lens.max())], encoder_lens
+
+    asr._encode = padded
+
+
 def _clean_transcript(text: str, provider: str) -> str:
     """Нормализовать пробелы и убрать только известную отдельную концовку Whisper."""
     cleaned = re.sub(r"[\t\r\n ]+", " ", text or "").strip()
@@ -586,6 +624,9 @@ class VoiceTyperApp:
         self._local_ready = threading.Event()
         self._local_load_thread = None
         self._local_state_lock = threading.Lock()
+        self._local_device = DEFAULT_LOCAL_DEVICE   # выбранное устройство
+        self._local_loaded_device = ""              # выбор, под который собрана текущая модель
+        self._local_loader_busy = False             # поток загрузки жив; смену устройства он подхватит сам
 
         # Провайдеры транскрипции — Gemini и Groq хранятся независимо
         self._provider = DEFAULT_PROVIDER
@@ -630,7 +671,7 @@ class VoiceTyperApp:
 
         self.root = ctk.CTk()
         self.root.title(WINDOW_TITLE)
-        self.root.geometry("480x520")
+        self.root.geometry("480x556")
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self._minimize_to_tray)
 
@@ -716,6 +757,9 @@ class VoiceTyperApp:
         self._lbl_mode.configure(text=self._s("mode_lbl"))
         self._lbl_provider.configure(text=self._s("provider_lbl"))
         self._lbl_model.configure(text=self._s("model_lbl"))
+        self._lbl_device.configure(text=self._s("device_lbl"))
+        self._device_menu.configure(values=[self._device_label(d) for d in LOCAL_DEVICES])
+        self.device_var.set(self._device_label(self._local_device))
         self._lbl_hotkey.configure(text=self._s("hotkey_lbl"))
         self.hotkey_capture_btn.configure(text=self._s("hotkey_change"))
         self._lbl_language.configure(text=self._s("language_lbl"))
@@ -819,6 +863,19 @@ class VoiceTyperApp:
             command=self._on_model_changed,
         )
         self._model_menu.pack(side="left")
+
+        # Device — где работает локальная модель (для облачных провайдеров меню отключено)
+        r_device = ctk.CTkFrame(sf, fg_color="transparent")
+        r_device.pack(fill="x", padx=12, pady=(0, 4))
+        self._lbl_device = ctk.CTkLabel(r_device, text=self._s("device_lbl"), width=100, anchor="w")
+        self._lbl_device.pack(side="left")
+        self.device_var = ctk.StringVar(value=self._device_label(self._local_device))
+        self._device_menu = ctk.CTkOptionMenu(
+            r_device, variable=self.device_var,
+            values=[self._device_label(d) for d in LOCAL_DEVICES], width=160,
+            command=self._on_device_changed,
+        )
+        self._device_menu.pack(side="left")
 
         # Hotkey — capture-режим
         self.hotkey_row = ctk.CTkFrame(sf, fg_color="transparent")
@@ -1067,7 +1124,24 @@ class VoiceTyperApp:
             self._start_local_model_load()
         self._auto_save()
 
+    def _device_label(self, device: str) -> str:
+        return self._s("device_gpu" if device == LOCAL_DEVICE_GPU else "device_cpu")
+
+    def _on_device_changed(self, value):
+        device = next((d for d in LOCAL_DEVICES if self._device_label(d) == value), None)
+        if device is None:
+            return
+        with self._local_state_lock:
+            if device == self._local_device:
+                return
+            self._local_device = device
+        self._log("info", f"Local device changed to: {device}")
+        self._auto_save()
+        if self._provider == LOCAL_PROVIDER:
+            self._start_local_model_load()
+
     def _apply_provider_ui(self):
+        self._device_menu.configure(state="normal" if self._provider == LOCAL_PROVIDER else "disabled")
         if self._provider == LOCAL_PROVIDER:
             self._model_menu.configure(values=[LOCAL_MODEL_LABEL])
             self.model_var.set(LOCAL_MODEL_LABEL)
@@ -1146,6 +1220,7 @@ class VoiceTyperApp:
                 json.dump({
                     "settings_version": SETTINGS_VERSION,
                     "provider": self.provider_var.get(),
+                    "local_device": self._local_device,
                     "gemini_api_key": self._gemini_api_key,
                     "groq_api_key": self._groq_api_key,
                     "gemini_model": self._gemini_model,
@@ -1317,6 +1392,9 @@ class VoiceTyperApp:
             provider = LOCAL_PROVIDER
         self._provider = provider
         self.provider_var.set(provider)
+        # Нет поля в старых настройках — видеокарта; без неё загрузка сама перейдёт на процессор.
+        device = data.get("local_device", DEFAULT_LOCAL_DEVICE)
+        self._local_device = device if device in LOCAL_DEVICES else DEFAULT_LOCAL_DEVICE
         self._apply_provider_ui()
 
         hotkey_str = data.get("hotkey", "F8")
@@ -1375,11 +1453,16 @@ class VoiceTyperApp:
 
     def _start_local_model_load(self):
         with self._local_state_lock:
-            if self._local_state in ("loading", "ready"):
+            if self._local_loader_busy:
+                return  # поток загрузки сверит выбранное устройство перед выходом
+            if self._local_state == "ready" and self._local_loaded_device == self._local_device:
                 return
-            self._local_state = "loading"
-            self._local_error = ""
-            self._local_ready.clear()
+            # Смена устройства у готовой модели: прежняя продолжает распознавать, пока грузится новая.
+            if self._local_state != "ready":
+                self._local_state = "loading"
+                self._local_error = ""
+                self._local_ready.clear()
+            self._local_loader_busy = True
 
         if self._provider == LOCAL_PROVIDER:
             self._set_status("status_model_loading", "#FF9800", tray_state="processing")
@@ -1425,6 +1508,82 @@ class VoiceTyperApp:
                         pass
 
     def _load_local_model(self):
+        # Устройство могли сменить во время загрузки: тогда модель собирается заново. Флаг загрузчика
+        # снимается под тем же замком, где сверяется выбор, чтобы смена в этот момент не потерялась.
+        try:
+            while True:
+                device = self._local_device
+                self._load_local_model_on(device)
+                with self._local_state_lock:
+                    if device == self._local_device or self._shutdown.is_set():
+                        self._local_loader_busy = False
+                        return
+                self._log("info", f"Local device changed during load, reloading on {self._local_device}")
+        except BaseException:
+            with self._local_state_lock:
+                self._local_loader_busy = False
+            raise
+
+    @staticmethod
+    def _local_session_options(gpu: bool):
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = LOCAL_ASR_THREADS
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        if gpu:
+            # DirectML не поддерживает шаблоны памяти и параллельное выполнение графа.
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return options
+
+    def _load_gigaam(self, device: str, cpu_options):
+        """GigaAM на выбранном устройстве. Возвращает (модель, фактическое устройство)."""
+        if device == LOCAL_DEVICE_GPU:
+            if LOCAL_GPU_PROVIDER not in ort.get_available_providers():
+                self._log("warn", "Local GPU unavailable: DirectML runtime is not installed, using CPU")
+            else:
+                try:
+                    model = onnx_asr.load_model(
+                        LOCAL_MODEL_NAME,
+                        LOCAL_MODEL_DIR,
+                        quantization=LOCAL_MODEL_QUANTIZATION,
+                        providers=[LOCAL_GPU_PROVIDER, "CPUExecutionProvider"],
+                        sess_options=self._local_session_options(gpu=True),
+                    )
+                    self._prepare_gpu_asr(model)
+                    return model, LOCAL_DEVICE_GPU
+                except Exception as e:
+                    self._log("warn", f"Local GPU load failed, using CPU: {str(e)[:300]}")
+        model = onnx_asr.load_model(
+            LOCAL_MODEL_NAME,
+            LOCAL_MODEL_DIR,
+            quantization=LOCAL_MODEL_QUANTIZATION,
+            providers=["CPUExecutionProvider"],
+            sess_options=cpu_options,
+        )
+        return model, LOCAL_DEVICE_CPU
+
+    def _prepare_gpu_asr(self, model):
+        """Кодировщик на видеокарте с входом одной длины; декодер и joint RNN-T — на процессор.
+
+        onnx-asr 0.12.0 создаёт все три сессии с одними провайдерами, поэтому две мелкие
+        пересоздаются здесь (закрытые поля GigaamV2Rnnt; версия onnx-asr закреплена в requirements).
+        Без этих полей модель остаётся рабочей, только медленнее.
+        """
+        asr = getattr(model, "asr", None)
+        if asr is None or not all(hasattr(asr, name) for name in ("_decoder", "_joiner", "_encode")):
+            self._log("warn", "Local GPU: RNN-T layout not found, running without GPU tuning")
+            return
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        suffix = f".{LOCAL_MODEL_QUANTIZATION}" if LOCAL_MODEL_QUANTIZATION else ""
+        prefix = os.path.join(LOCAL_MODEL_DIR, "v3_e2e_rnnt")
+        asr._decoder = ort.InferenceSession(f"{prefix}_decoder{suffix}.onnx", options, providers=["CPUExecutionProvider"])
+        asr._joiner = ort.InferenceSession(f"{prefix}_joint{suffix}.onnx", options, providers=["CPUExecutionProvider"])
+        _pad_encoder_input(asr, LOCAL_GPU_FEATURE_FRAMES)
+        # Первый запуск закрепляет быструю длину — делаем его сразу, а не на первой фразе.
+        model.recognize(np.zeros(SAMPLE_RATE, dtype=np.float32), sample_rate=SAMPLE_RATE)
+
+    def _load_local_model_on(self, device: str):
         if not LOCAL_ASR_AVAILABLE:
             self._finish_local_model_error("onnx-asr or numpy package is not installed")
             return
@@ -1437,16 +1596,8 @@ class VoiceTyperApp:
                 LOCAL_MODEL_REVISION,
                 LOCAL_MODEL_FILES,
             )
-            session_options = ort.SessionOptions()
-            session_options.intra_op_num_threads = LOCAL_ASR_THREADS
-            session_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            model = onnx_asr.load_model(
-                LOCAL_MODEL_NAME,
-                LOCAL_MODEL_DIR,
-                quantization=LOCAL_MODEL_QUANTIZATION,
-                providers=["CPUExecutionProvider"],
-                sess_options=session_options,
-            )
+            session_options = self._local_session_options(gpu=False)
+            model, active_device = self._load_gigaam(device, session_options)
 
             long_model = None
             vad_model = None
@@ -1473,16 +1624,34 @@ class VoiceTyperApp:
                 self._local_model = model
                 self._local_vad_model = vad_model
                 self._local_long_model = long_model
+                self._local_loaded_device = device
                 self._local_state = "ready"
                 self._local_error = ""
                 self._local_ready.set()
 
             elapsed = time.perf_counter() - started
-            self._log("info", f"Local GigaAM ready in {elapsed:.2f}s")
+            encoder = getattr(getattr(model, "asr", None), "_encoder", None)
+            encoder_providers = encoder.get_providers() if encoder is not None else "?"
+            self._log(
+                "info",
+                f"Local GigaAM ready in {elapsed:.2f}s, requested={device} active={active_device} "
+                f"encoder={encoder_providers}",
+            )
+            gpu_fallback = device == LOCAL_DEVICE_GPU and active_device != LOCAL_DEVICE_GPU
             if not self._shutdown.is_set():
-                self._ui(lambda: self._set_status("status_ready", "#4CAF50")
+                self._ui(lambda: (self._set_status("status_gpu_fallback", "#FF9800") if gpu_fallback
+                                  else self._set_status("status_ready", "#4CAF50"))
                          if self._provider == LOCAL_PROVIDER else None)
         except Exception as e:
+            with self._local_state_lock:
+                keep_previous = self._local_state == "ready"
+            if keep_previous:
+                # Не удалась только смена устройства: прежняя модель продолжает работать.
+                self._log("error", f"Local GigaAM reload on {device} failed, previous model kept: {str(e)[:300]}")
+                if not self._shutdown.is_set():
+                    self._ui(lambda: self._set_status("status_ready", "#4CAF50")
+                             if self._provider == LOCAL_PROVIDER else None)
+                return
             self._finish_local_model_error(str(e))
 
     def _finish_local_model_error(self, error: str):

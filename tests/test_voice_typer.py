@@ -99,6 +99,144 @@ class RecordingLifecycleTests(unittest.TestCase):
         self.assertTrue(live.usable())
 
 
+class LocalDeviceTests(unittest.TestCase):
+    """Выбор устройства: видеокарта с откатом на процессор, перезагрузка модели при смене."""
+
+    def _make_app(self, device):
+        app = voice_typer.VoiceTyperApp.__new__(voice_typer.VoiceTyperApp)
+        app._shutdown = threading.Event()
+        app._local_state_lock = threading.Lock()
+        app._local_ready = threading.Event()
+        app._local_state = "not_started"
+        app._local_error = ""
+        app._local_device = device
+        app._local_loaded_device = ""
+        app._local_loader_busy = False
+        app._provider = voice_typer.LOCAL_PROVIDER
+        app.logs = []
+        app._log = lambda level, message: app.logs.append((level, message))
+        app._ui = lambda callback: None
+        app._set_status = lambda *args, **kwargs: None
+        return app
+
+    def _fake_load_model(self, calls, fail_gpu=False):
+        def load_model(name, path, quantization=None, providers=None, sess_options=None):
+            calls.append(list(providers))
+            if fail_gpu and providers[0] == voice_typer.LOCAL_GPU_PROVIDER:
+                raise RuntimeError("DirectML device lost")
+            return SimpleNamespace(asr=None, providers=list(providers))
+        return load_model
+
+    def test_gpu_request_uses_directml_encoder(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
+        calls, moved = [], []
+        app._prepare_gpu_asr = lambda model: moved.append(model)
+        with patch.object(voice_typer.ort, "get_available_providers",
+                          return_value=["DmlExecutionProvider", "CPUExecutionProvider"]), \
+             patch.object(voice_typer.onnx_asr, "load_model", self._fake_load_model(calls)):
+            model, active = app._load_gigaam(voice_typer.LOCAL_DEVICE_GPU, None)
+        self.assertEqual(active, voice_typer.LOCAL_DEVICE_GPU)
+        self.assertEqual(calls, [["DmlExecutionProvider", "CPUExecutionProvider"]])
+        self.assertEqual(moved, [model])
+
+    def test_gpu_without_directml_falls_back_to_cpu(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
+        calls = []
+        with patch.object(voice_typer.ort, "get_available_providers", return_value=["CPUExecutionProvider"]), \
+             patch.object(voice_typer.onnx_asr, "load_model", self._fake_load_model(calls)):
+            _, active = app._load_gigaam(voice_typer.LOCAL_DEVICE_GPU, None)
+        self.assertEqual(active, voice_typer.LOCAL_DEVICE_CPU)
+        self.assertEqual(calls, [["CPUExecutionProvider"]])
+        self.assertTrue(any("DirectML runtime is not installed" in m for _, m in app.logs))
+
+    def test_gpu_load_failure_falls_back_to_cpu(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
+        calls = []
+        app._prepare_gpu_asr = lambda model: None
+        with patch.object(voice_typer.ort, "get_available_providers",
+                          return_value=["DmlExecutionProvider", "CPUExecutionProvider"]), \
+             patch.object(voice_typer.onnx_asr, "load_model", self._fake_load_model(calls, fail_gpu=True)):
+            _, active = app._load_gigaam(voice_typer.LOCAL_DEVICE_GPU, None)
+        self.assertEqual(active, voice_typer.LOCAL_DEVICE_CPU)
+        self.assertEqual(calls[-1], ["CPUExecutionProvider"])
+        self.assertTrue(any("DirectML device lost" in m for _, m in app.logs))
+
+    def test_cpu_request_never_touches_directml(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_CPU)
+        calls = []
+        with patch.object(voice_typer.onnx_asr, "load_model", self._fake_load_model(calls)):
+            _, active = app._load_gigaam(voice_typer.LOCAL_DEVICE_CPU, None)
+        self.assertEqual(active, voice_typer.LOCAL_DEVICE_CPU)
+        self.assertEqual(calls, [["CPUExecutionProvider"]])
+
+    def test_device_change_during_load_reloads_on_new_device(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
+        app._local_loader_busy = True
+        loaded = []
+
+        def load_on(device):
+            loaded.append(device)
+            if len(loaded) == 1:
+                app._local_device = voice_typer.LOCAL_DEVICE_CPU  # смена выбора посреди загрузки
+        app._load_local_model_on = load_on
+
+        app._load_local_model()
+
+        self.assertEqual(loaded, [voice_typer.LOCAL_DEVICE_GPU, voice_typer.LOCAL_DEVICE_CPU])
+        self.assertFalse(app._local_loader_busy)
+
+    def test_ready_model_keeps_serving_while_new_device_loads(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_CPU)
+        app._local_state = "ready"
+        app._local_loaded_device = voice_typer.LOCAL_DEVICE_GPU
+        app._local_ready.set()
+        started = threading.Event()
+        release = threading.Event()
+
+        def load_on(device):
+            started.set()
+            release.wait(5)
+        app._load_local_model_on = load_on
+
+        app._start_local_model_load()
+        self.assertTrue(started.wait(5))
+        self.assertEqual(app._local_state, "ready")   # прежняя модель доступна для распознавания
+        self.assertTrue(app._local_ready.is_set())
+        first_loader = app._local_load_thread
+        app._start_local_model_load()                   # повторный запрос не создаёт второй загрузчик
+        self.assertIs(app._local_load_thread, first_loader)
+        release.set()
+        app._local_load_thread.join(5)
+        self.assertFalse(app._local_loader_busy)
+
+    def test_gpu_encoder_input_is_padded_to_one_length_with_true_length(self):
+        seen = []
+
+        def encode(features, lens):
+            seen.append((features.shape, features[..., -1].any(), lens.tolist()))
+            return np.ones((1, features.shape[-1] // 4, 8), dtype=np.float32), lens // 4
+        asr = SimpleNamespace(_encode=encode)
+        voice_typer._pad_encoder_input(asr, 64)
+
+        features = np.ones((1, 4, 40), dtype=np.float32)
+        out, out_lens = asr._encode(features, np.array([40]))
+
+        self.assertEqual(seen, [((1, 4, 64), False, [40])])  # дополнено нулями, длина истинная
+        self.assertEqual(out.shape, (1, 10, 8))                # декодер не видит дополненных кадров
+        self.assertEqual(out_lens.tolist(), [10])
+        long_input = np.ones((1, 4, 80), dtype=np.float32)
+        asr._encode(long_input, np.array([80]))
+        self.assertEqual(seen[-1][0], (1, 4, 80))              # длиннее предела — как есть
+
+    def test_ready_model_on_same_device_is_not_reloaded(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
+        app._local_state = "ready"
+        app._local_loaded_device = voice_typer.LOCAL_DEVICE_GPU
+        app._load_local_model_on = lambda device: self.fail("model must not reload")
+        app._start_local_model_load()
+        self.assertFalse(app._local_loader_busy)
+
+
 def _frames_from_pcm(pcm: bytes) -> list[bytes]:
     step = voice_typer.CHUNK_SIZE * 2
     return [pcm[i:i + step] for i in range(0, len(pcm), step)]
