@@ -1,4 +1,5 @@
 import threading
+import heapq
 import queue
 import time
 import unittest
@@ -99,6 +100,154 @@ class RecordingLifecycleTests(unittest.TestCase):
         self.assertTrue(live.usable())
 
 
+class _FakeStream:
+    """Микрофон стенда: блок звука на каждое чтение, как PyAudio, только быстрее."""
+
+    def __init__(self, delay=0.01):
+        self.delay = delay
+        self.reads = 0
+
+    def read(self, size, exception_on_overflow=False):
+        time.sleep(self.delay)
+        self.reads += 1
+        return b"\x00\x00" * size
+
+    def stop_stream(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class ReleaseTailTests(unittest.TestCase):
+    """После отпускания клавиши микрофон дописывает хвост: концовка фразы не обрезается (2026-12-08)."""
+
+    def _make_app(self, stream):
+        app = voice_typer.VoiceTyperApp.__new__(voice_typer.VoiceTyperApp)
+        app.audio = SimpleNamespace(open=lambda **kwargs: stream)
+        app.stream = None
+        app.audio_frames = []
+        app.is_recording = True
+        app._record_until = None
+        app._key_held = True
+        app._live = None
+        app._hotkey_key = voice_typer.keyboard.Key.f8
+        app._log = lambda *_: None
+        app.statuses = []
+        app._ui = lambda callback: app.statuses.append(callback)
+        app._set_status = lambda key, *args, **kwargs: None
+        app._process_and_paste = lambda **kwargs: None
+        return app
+
+    def test_recording_continues_after_release_for_tail(self):
+        stream = _FakeStream()
+        app = self._make_app(stream)
+        with patch.object(voice_typer, "PTT_RELEASE_TAIL_SECONDS", 0.2):
+            recorder = threading.Thread(target=app._record_loop)
+            recorder.start()
+            time.sleep(0.1)
+            before = stream.reads
+            released = time.monotonic()
+            app._on_key_release(app._hotkey_key)
+            recorder.join(2)
+            stopped = time.monotonic() - released
+        self.assertFalse(recorder.is_alive())
+        # Старое поведение: обрыв на первом же чтении после отпускания (1 блок).
+        self.assertGreaterEqual(stream.reads - before, 10)
+        self.assertGreaterEqual(stopped, 0.19)
+        self.assertLess(stopped, 0.6)
+        self.assertEqual(len(app.audio_frames), stream.reads)
+        self.assertFalse(app.is_recording)
+        self.assertFalse(app._key_held)
+
+    def test_release_tail_default_is_short(self):
+        self.assertGreaterEqual(voice_typer.PTT_RELEASE_TAIL_SECONDS, 0.5)
+        self.assertLessEqual(voice_typer.PTT_RELEASE_TAIL_SECONDS, 1.0)
+
+    def test_shutdown_during_tail_stops_microphone_at_once(self):
+        stream = _FakeStream()
+        app = self._make_app(stream)
+        with patch.object(voice_typer, "PTT_RELEASE_TAIL_SECONDS", 5.0):
+            recorder = threading.Thread(target=app._record_loop)
+            recorder.start()
+            time.sleep(0.05)
+            app._on_key_release(app._hotkey_key)
+            time.sleep(0.05)
+            app.is_recording = False     # так выход из программы останавливает запись
+            recorder.join(1)
+        self.assertFalse(recorder.is_alive())
+
+    def test_new_press_starts_without_old_deadline(self):
+        app = self._make_app(_FakeStream())
+        app._record_until = time.monotonic() - 10
+        app._key_held = False
+        app._hotkey_modifiers = app._pressed_modifiers = set()
+        app._cooldown_until = 0
+        app._processing_lock = threading.Lock()
+        app._cancel_retry = threading.Event()
+        app._user32 = SimpleNamespace(GetForegroundWindow=lambda: 17)
+        started = threading.Event()
+        app._record_loop = started.set
+        app._start_live_transcription = lambda frames: None
+        with patch.object(voice_typer, "_get_window_title", return_value="Test"):
+            app._on_key_press(app._hotkey_key)
+        self.assertTrue(started.wait(1))
+        self.assertIsNone(app._record_until)
+        self.assertTrue(app.is_recording)
+
+
+class HotkeyMenuTests(unittest.TestCase):
+    def _make_app(self, current):
+        app = voice_typer.VoiceTyperApp.__new__(voice_typer.VoiceTyperApp)
+        value = {"v": current}
+        app.hotkey_var = SimpleNamespace(get=lambda: value["v"], set=lambda v: value.update(v=v))
+        menu = {}
+        app._hotkey_menu = SimpleNamespace(configure=lambda **kwargs: menu.update(kwargs))
+        app.hotkey_capture_btn = SimpleNamespace(configure=lambda **kwargs: None)
+        app._pressed_modifiers = set()
+        app._apply_mode = lambda: None
+        app._auto_save = lambda: None
+        app._update_hint = lambda: None
+        app._log = lambda *_: None
+        return app, menu, value
+
+    def test_choosing_function_key_sets_hotkey(self):
+        app, menu, value = self._make_app("F8")
+        app._on_hotkey_selected("F9")
+        self.assertEqual(app._hotkey_key, voice_typer.keyboard.Key.f9)
+        self.assertEqual(app._hotkey_modifiers, set())
+        self.assertEqual(value["v"], "F9")
+        self.assertEqual(menu["values"], voice_typer.HOTKEY_CHOICES)
+
+    def test_captured_combination_appears_in_list(self):
+        app, menu, value = self._make_app("F8")
+        app._apply_captured_hotkey(voice_typer.keyboard.KeyCode.from_char("q"), ["Ctrl"], "Ctrl+Q")
+        self.assertEqual(menu["values"], voice_typer.HOTKEY_CHOICES + ["Ctrl+Q"])
+        self.assertEqual(app._hotkey_modifiers, {"Ctrl"})
+
+
+class AppIconTests(unittest.TestCase):
+    def test_only_capsule_turns_red_while_recording(self):
+        idle = np.asarray(voice_typer._draw_app_icon(256, "idle")).astype(int)
+        rec = np.asarray(voice_typer._draw_app_icon(256, "recording")).astype(int)
+        changed = np.argwhere(np.abs(idle - rec).sum(axis=2) > 30)
+        # Меняется только головка: верхняя половина значка, середина по ширине; подставка и фон те же.
+        self.assertGreater(len(changed), 1000)
+        self.assertLess(changed[:, 0].max(), 256 * 0.6)
+        self.assertGreater(changed[:, 1].min(), 256 * 0.35)
+        self.assertLess(changed[:, 1].max(), 256 * 0.65)
+        r, g, b, _ = rec[90, 128]
+        self.assertGreater(r, 200)
+        self.assertLess(g, 100)
+
+    def test_idle_icon_is_white_mic_on_green(self):
+        icon = np.asarray(voice_typer._draw_app_icon(256, "idle")).astype(int)
+        self.assertTrue((icon[90, 128, :3] > 240).all())          # головка белая
+        r, g, b, a = icon[20, 128]
+        self.assertGreater(g, r + 40)                             # фон зелёный
+        self.assertEqual(a, 255)
+
+
 class LocalDeviceTests(unittest.TestCase):
     """Выбор устройства: видеокарта с откатом на процессор, перезагрузка модели при смене."""
 
@@ -111,6 +260,8 @@ class LocalDeviceTests(unittest.TestCase):
         app._local_error = ""
         app._local_device = device
         app._local_loaded_device = ""
+        app._local_engine = voice_typer.LOCAL_ENGINE_GIGAAM
+        app._local_loaded_engine = ""
         app._local_loader_busy = False
         app._provider = voice_typer.LOCAL_PROVIDER
         app.logs = []
@@ -232,9 +383,98 @@ class LocalDeviceTests(unittest.TestCase):
         app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
         app._local_state = "ready"
         app._local_loaded_device = voice_typer.LOCAL_DEVICE_GPU
+        app._local_loaded_engine = voice_typer.LOCAL_ENGINE_GIGAAM
         app._load_local_model_on = lambda device: self.fail("model must not reload")
         app._start_local_model_load()
         self.assertFalse(app._local_loader_busy)
+
+    def test_model_switch_reloads_ready_model(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
+        app._local_state = "ready"
+        app._local_loaded_device = voice_typer.LOCAL_DEVICE_GPU
+        app._local_loaded_engine = voice_typer.LOCAL_ENGINE_GIGAAM
+        app._local_engine = voice_typer.LOCAL_ENGINE_TINYASR
+        loaded = []
+        app._load_local_model_on = lambda device: loaded.append((app._local_engine, device))
+        app._start_local_model_load()
+        app._local_load_thread.join(5)
+        self.assertEqual(loaded, [(voice_typer.LOCAL_ENGINE_TINYASR, voice_typer.LOCAL_DEVICE_GPU)])
+        self.assertFalse(app._local_loader_busy)
+
+    def test_ready_telegram_model_ignores_device_choice(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_CPU)
+        app._local_state = "ready"
+        app._local_engine = voice_typer.LOCAL_ENGINE_TINYASR
+        app._local_loaded_engine = voice_typer.LOCAL_ENGINE_TINYASR
+        app._local_loaded_device = voice_typer.LOCAL_DEVICE_GPU   # загружена при другом выборе устройства
+        app._load_local_model_on = lambda device: self.fail("Telegram model runs on CPU only, no reload")
+        app._start_local_model_load()
+        self.assertFalse(app._local_loader_busy)
+
+    def test_model_change_during_load_reloads_new_model(self):
+        app = self._make_app(voice_typer.LOCAL_DEVICE_GPU)
+        app._local_loader_busy = True
+        loaded = []
+
+        def load_on(device):
+            loaded.append(app._local_engine)
+            if len(loaded) == 1:
+                app._local_engine = voice_typer.LOCAL_ENGINE_TINYASR   # смена модели посреди загрузки
+        app._load_local_model_on = load_on
+
+        app._load_local_model()
+
+        self.assertEqual(loaded, [voice_typer.LOCAL_ENGINE_GIGAAM, voice_typer.LOCAL_ENGINE_TINYASR])
+        self.assertFalse(app._local_loader_busy)
+
+
+class TinyAsrWrapperTests(unittest.TestCase):
+    """Обёртка движка Телеграма: подкладка тишины, сбор слов, длинный путь одним отрезком."""
+
+    def _make_model(self, pieces):
+        seen = {}
+        queue_ = list(pieces)
+
+        def file_new(models, pcm, n, langs, beam):
+            seen.update(n=n, langs=langs, beam=beam, head=[pcm[i] for i in range(n)][:3],
+                        lead=[pcm[i] for i in range(voice_typer._TinyAsrModel.LEAD_SAMPLES)],
+                        first=pcm[voice_typer._TinyAsrModel.LEAD_SAMPLES])
+            return 7
+
+        lib = SimpleNamespace(
+            tinyasr_file_new=file_new,
+            tinyasr_file_next=lambda handle: queue_.pop(0) if queue_ else None,
+            tinyasr_file_free=lambda handle: seen.update(freed=handle),
+            tinyasr_free=lambda models: None,
+        )
+        model = voice_typer._TinyAsrModel.__new__(voice_typer._TinyAsrModel)
+        model._lib, model._models, model._langs = lib, 1, b"ru"
+        return model, seen
+
+    def test_recognize_prepends_lead_silence_and_joins_words(self):
+        pieces = ['[{"text":"Привет,","start":0.2,"end":0.5},{"text":"мир.","start":0.5,"end":0.9}]'.encode(),
+                  '[{"text":"\\n","start":1,"end":1},{"text":"Ещё","start":1.1,"end":1.4}]'.encode("utf-8")]
+        model, seen = self._make_model(pieces)
+        audio = np.full(1600, 0.5, dtype=np.float32)
+
+        text = model.recognize(audio, sample_rate=voice_typer.SAMPLE_RATE)
+
+        self.assertEqual(text, "Привет, мир. Ещё")
+        self.assertEqual(seen["n"], 1600 + voice_typer._TinyAsrModel.LEAD_SAMPLES)
+        self.assertEqual(voice_typer._TinyAsrModel.LEAD_SAMPLES, 2560)   # 160 мс, как в Telegram Desktop
+        self.assertFalse(any(seen["lead"]))
+        self.assertAlmostEqual(seen["first"], 0.5)
+        self.assertEqual((seen["langs"], seen["beam"], seen["freed"]), (b"ru", 0, 7))
+
+    def test_recognize_rejects_other_sample_rate(self):
+        model, _ = self._make_model([])
+        with self.assertRaises(ValueError):
+            model.recognize(np.zeros(10, dtype=np.float32), sample_rate=8000)
+
+    def test_long_path_returns_single_segment(self):
+        model = SimpleNamespace(recognize=lambda waveform, sample_rate: "весь текст")
+        segments = voice_typer._TinyAsrLong(model).recognize(np.zeros(5, dtype=np.float32))
+        self.assertEqual([s.text for s in segments], ["весь текст"])
 
 
 def _frames_from_pcm(pcm: bytes) -> list[bytes]:
@@ -584,18 +824,164 @@ class StabilityRegressionTests(unittest.TestCase):
             app._shutdown.set()
             worker.join(1)
 
-    def test_clipboard_restore_precedes_next_phrase(self):
-        app = self.make_app()
-        actions, timers = [], []
-        app._user32 = SimpleNamespace(GetForegroundWindow=lambda: 17, keybd_event=lambda *args: None)
-        app.root = SimpleNamespace(after=lambda delay, callback: timers.append((delay, callback)))
-        app._set_status = lambda *args, **kwargs: None
-        app._restore_clipboard = lambda text: actions.append("restore")
-        with patch.object(voice_typer, "_get_window_title", return_value="Test"):
-            app._send_paste_keys(17, "original", lambda: actions.append("next"))
-        self.assertEqual(actions, [])
-        next(callback for delay, callback in timers if delay == 300)()
-        self.assertEqual(actions, ["restore", "next"])
+    def test_typing_completion_releases_next_phrase(self):
+        h = _TypingHarness(self)
+        h.type_text("текст")
+        self.assertEqual(h.completed, [])
+        h.run_all()
+        self.assertEqual(h.completed, ["текст"])
+        self.assertGreater(h.completed_at[0], h.sent_at[-1])
+
+
+class _TypingHarness:
+    """Набор диктовки с управляемыми таймерами after() и фальшивым SendInput."""
+
+    def __init__(self, test, foreground=17, send_result=None, modifier_polls=0):
+        self.timers = []
+        self.now = 0
+        self._order = 0
+        self.sent_units = []        # единицы UTF-16 по порядку нажатий
+        self.sent_flags = []        # флаги каждого события
+        self.sent_at = []           # момент каждого вызова SendInput
+        self.send_calls = 0
+        self.statuses = []
+        self.completed = []
+        self.completed_at = []
+        self.foreground = foreground
+        self.focus_calls = []
+        self.send_result = send_result
+        self.modifier_polls = modifier_polls    # сколько опросов подряд модификатор ещё зажат
+        app = voice_typer.VoiceTyperApp.__new__(voice_typer.VoiceTyperApp)
+        app._log = lambda *_: None
+        app._shutdown = threading.Event()
+        app.root = SimpleNamespace(after=self.after)    # без clipboard_*: обращение к буферу Tk упало бы
+        app._user32 = SimpleNamespace(
+            GetForegroundWindow=lambda: self.foreground,
+            IsWindow=lambda hwnd: True,
+            SetForegroundWindow=self.set_foreground,
+            GetAsyncKeyState=self.key_state,
+        )
+        app._set_status = lambda key, *args, **kwargs: self.statuses.append(key)
+        app._send_input = self.send_input
+        self.app = app
+        test.enterContext(patch.object(voice_typer, "_get_window_title", return_value="Test"))
+        # Любое обращение к системному буферу во время вставки — провал теста.
+        user32 = voice_typer.ctypes.windll.user32
+        for name in ("OpenClipboard", "EmptyClipboard", "SetClipboardData", "GetClipboardData"):
+            test.enterContext(patch.object(user32, name, side_effect=AssertionError(f"{name} called")))
+
+    def after(self, delay, callback):
+        self._order += 1
+        heapq.heappush(self.timers, (self.now + delay, self._order, callback))
+
+    def set_foreground(self, hwnd):
+        self.focus_calls.append((self.now, hwnd))
+        self.foreground = hwnd
+        return 1
+
+    def key_state(self, key):
+        if key == 0x11 and self.modifier_polls > 0:     # Ctrl
+            self.modifier_polls -= 1
+            return 0x8000
+        return 0
+
+    def send_input(self, count, events, size):
+        self.send_calls += 1
+        self.sent_at.append(self.now)
+        assert size == voice_typer.ctypes.sizeof(voice_typer._INPUT)
+        assert count == len(events)
+        for event in events:
+            assert event.type == voice_typer.INPUT_KEYBOARD and event.u.ki.wVk == 0
+            self.sent_flags.append(event.u.ki.dwFlags)
+            if not event.u.ki.dwFlags & voice_typer.KEYEVENTF_KEYUP:
+                self.sent_units.append(event.u.ki.wScan)
+        return count if self.send_result is None else self.send_result
+
+    def typed_text(self):
+        return b"".join(u.to_bytes(2, "little") for u in self.sent_units).decode("utf-16-le")
+
+    def type_text(self, text, hwnd=17):
+        def done():
+            self.completed.append(text)
+            self.completed_at.append(self.now)
+        self.app._paste_pipeline(text, hwnd, on_done=done)
+
+    def run_all(self, limit_ms=60_000):
+        while self.timers:
+            if self.timers[0][0] > limit_ms:
+                raise AssertionError("таймеры не заканчиваются: бесконечное ожидание")
+            self.now, _, callback = heapq.heappop(self.timers)
+            callback()
+
+
+class TypingInsertTests(unittest.TestCase):
+    """Диктовка набирается в окно через SendInput и не касается буфера обмена (решение 2026-10-06)."""
+
+    def test_text_is_typed_as_unicode_pairs_without_clipboard(self):
+        h = _TypingHarness(self)
+        h.type_text("Ссылка: https://genesis-pw.net/?a=1&b=«2»")
+        h.run_all()
+        self.assertEqual(h.typed_text(), "Ссылка: https://genesis-pw.net/?a=1&b=«2»")
+        down = voice_typer.KEYEVENTF_UNICODE
+        up = voice_typer.KEYEVENTF_UNICODE | voice_typer.KEYEVENTF_KEYUP
+        self.assertEqual(h.sent_flags, [down, up] * len(h.sent_units))
+        self.assertIn("status_pasted", h.statuses)
+        self.assertEqual(len(h.completed), 1)
+
+    def test_newlines_and_tabs_become_spaces(self):
+        # Enter в чате отправил бы сообщение, Tab увёл бы фокус.
+        h = _TypingHarness(self)
+        h.type_text("первая\r\nвторая\nтретья\tчетвёртая")
+        h.run_all()
+        self.assertEqual(h.typed_text(), "первая вторая третья четвёртая")
+
+    def test_long_text_goes_in_chunks_without_splitting_surrogates(self):
+        text = "а" * 39 + "😀" + "б" * 100
+        h = _TypingHarness(self)
+        h.type_text(text)
+        h.run_all()
+        self.assertEqual(h.typed_text(), text)
+        self.assertGreater(h.send_calls, 1)
+        units = voice_typer._typing_units(text)
+        for chunk in voice_typer._typing_chunks(units):
+            self.assertFalse(0xD800 <= chunk[-1] <= 0xDBFF, "порция обрывает суррогатную пару")
+        # Следующая порция уходит только после паузы: окно успевает принять символы.
+        self.assertTrue(all(b > a for a, b in zip(h.sent_at, h.sent_at[1:])))
+
+    def test_blocked_input_leaves_text_in_history_with_status(self):
+        h = _TypingHarness(self, send_result=0)
+        h.type_text("текст")
+        h.run_all()
+        self.assertEqual(h.send_calls, 1)
+        self.assertIn("status_insert_failed", h.statuses)
+        self.assertNotIn("status_pasted", h.statuses)
+        self.assertEqual(h.completed, ["текст"])
+
+    def test_waits_for_modifier_release_before_typing(self):
+        h = _TypingHarness(self, modifier_polls=3)
+        h.type_text("текст")
+        h.run_all()
+        self.assertEqual(h.typed_text(), "текст")
+        self.assertGreaterEqual(h.sent_at[0], 3 * voice_typer.MODIFIER_POLL_MS)
+
+    def test_stuck_modifier_does_not_block_forever(self):
+        h = _TypingHarness(self, modifier_polls=10_000)
+        h.type_text("текст")
+        h.run_all()
+        self.assertEqual(h.typed_text(), "текст")
+        self.assertLessEqual(h.sent_at[0], voice_typer.MODIFIER_WAIT_MS + 500)
+
+    def test_focus_returns_to_target_before_typing(self):
+        h = _TypingHarness(self, foreground=99)
+        h.type_text("текст", hwnd=17)
+        h.run_all()
+        self.assertEqual([hwnd for _, hwnd in h.focus_calls], [17])
+        self.assertGreater(h.sent_at[0], h.focus_calls[0][0])
+        self.assertEqual(h.typed_text(), "текст")
+
+    def test_input_structure_matches_windows_size(self):
+        expected = 40 if voice_typer.ctypes.sizeof(voice_typer.ctypes.c_void_p) == 8 else 28
+        self.assertEqual(voice_typer.ctypes.sizeof(voice_typer._INPUT), expected)
 
 
 if __name__ == "__main__":

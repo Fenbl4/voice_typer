@@ -40,13 +40,16 @@ class LocalStabilityTests(unittest.TestCase):
         # VOICETYPER_STABILITY_DEVICE=GPU проверяет путь видеокарты; по умолчанию процессор.
         app._local_device = os.environ.get("VOICETYPER_STABILITY_DEVICE", vt.LOCAL_DEVICE_CPU)
         app._local_loaded_device = ""
+        # VOICETYPER_STABILITY_ENGINE=tinyasr проверяет модель Телеграма; по умолчанию GigaAM.
+        app._local_engine = os.environ.get("VOICETYPER_STABILITY_ENGINE", vt.LOCAL_ENGINE_GIGAAM)
+        app._local_loaded_engine = ""
         app._local_loader_busy = True
         app._provider = vt.LOCAL_PROVIDER
         app._groq_client = app._gemini_client = None
         app.audio = SimpleNamespace(get_sample_size=lambda _: 2)
         app._ui = lambda callback: None
         app._log = lambda level, message: print(f"{level}: {message}", flush=True)
-        def require_cached(directory, repo, revision, files):
+        def require_cached(directory, repo, revision, files, url_template=None):
             # Do not repair/download models during an offline stability test.
             for filename, metadata in files.items():
                 path = Path(directory) / filename

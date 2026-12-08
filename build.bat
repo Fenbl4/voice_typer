@@ -28,6 +28,18 @@ if errorlevel 1 (
     set ICON_FLAG=--icon icon.ico
 )
 
+:: Движок распознавания Телеграма (tinyasr.dll) собирается из исходников; нужен Rust (rustup).
+if not exist tinyasr.dll (
+    echo       Building tinyasr.dll...
+    pwsh -NoProfile -ExecutionPolicy Bypass -File build_tinyasr.ps1
+    if errorlevel 1 (
+        echo.
+        echo [ERROR] tinyasr.dll build failed!
+        pause
+        exit /b 1
+    )
+)
+
 echo [3/4] Building executable...
 echo.
 
@@ -37,6 +49,7 @@ echo.
     --collect-data customtkinter ^
     --collect-data onnx_asr ^
     --copy-metadata onnx-asr ^
+    --add-binary "tinyasr.dll;." ^
     --exclude-module huggingface_hub ^
     --exclude-module fsspec ^
     --exclude-module gradio ^

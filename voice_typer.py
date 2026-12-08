@@ -19,20 +19,21 @@ import time
 import math
 import struct
 import re
+import gzip
 import hashlib
 import urllib.request
 import ctypes
 import ctypes.wintypes
 import winreg
 from datetime import datetime
+from types import SimpleNamespace
 
 import tkinter as tk
 import customtkinter as ctk
 import pystray
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 
 import pyaudio
-import pyperclip
 import pyautogui
 from pynput import keyboard
 from google import genai
@@ -120,6 +121,32 @@ LOCAL_VAD_FILES = {
     "silero_vad.onnx": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
 }
 
+# Вторая локальная модель — распознавание Телеграма: движок tinyasr (github.com/dkaraush/tinyasr,
+# GPL-3.0), им же распознаёт Telegram Desktop. Работает только на процессоре; библиотеку tinyasr.dll
+# собирает build_tinyasr.ps1 из той же ревизии, что и файлы модели ниже (формат файлов привязан к версии).
+# Модель en-ru-uk понимает русский, украинский и английский; язык закреплён русским.
+LOCAL_ENGINE_GIGAAM = "gigaam"
+LOCAL_ENGINE_TINYASR = "tinyasr"
+LOCAL_ENGINES = [LOCAL_ENGINE_GIGAAM, LOCAL_ENGINE_TINYASR]
+DEFAULT_LOCAL_ENGINE = LOCAL_ENGINE_GIGAAM
+TINYASR_MODEL_LABEL = "Telegram tinyasr (RU/UK/EN)"
+LOCAL_ENGINE_LABELS = {
+    LOCAL_ENGINE_GIGAAM: LOCAL_MODEL_LABEL,
+    LOCAL_ENGINE_TINYASR: TINYASR_MODEL_LABEL,
+}
+LOCAL_ENGINE_NAMES = {LOCAL_ENGINE_GIGAAM: "GigaAM", LOCAL_ENGINE_TINYASR: "tinyasr"}
+TINYASR_DLL_NAME = "tinyasr.dll"
+TINYASR_LANGS = "ru"
+TINYASR_REPO = "dkaraush/tinyasr"
+TINYASR_REVISION = "4171b3adb0b5fbeb99864435910d21cc40057652"
+TINYASR_URL_TEMPLATE = "https://raw.githubusercontent.com/{repo}/{revision}/models/{filename}"
+TINYASR_ASR_FILE = "en-ru-uk.tzf.gz"
+TINYASR_VAD_FILE = "silero_vad.onnx.gz"
+TINYASR_FILES = {
+    TINYASR_ASR_FILE: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+    TINYASR_VAD_FILE: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+}
+
 GEMINI_MODELS = [
     "gemini-3-flash-preview",   # Gemini 3 Flash (newest, preview)
     "gemini-2.5-flash",        # Gemini 2.5 Flash (stable, default)
@@ -141,6 +168,12 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 CHUNK_SIZE = 1024
 AUDIO_FORMAT = pyaudio.paInt16
+# Push-to-Talk: после отпускания клавиши микрофон пишет ещё столько. Звук приходит из микрофона
+# с задержкой (MME, у гарнитур бывает ещё своя обработка звука), а последний слог часто договаривается
+# в момент отпускания: обрыв записи ровно по клавише съедал концовки (2026-12-08, фраза кончалась
+# на полуслове). Модели хвост не теряют — проверено на обрезанных впритык записях; тишину хвоста
+# срезает обрезка краёв. Полнота текста важнее лишней доли секунды ожидания.
+PTT_RELEASE_TAIL_SECONDS = 0.7
 
 if getattr(sys, "frozen", False):
     APP_DIR = os.path.dirname(sys.executable)
@@ -156,6 +189,7 @@ WINDOW_TITLE = "Voice Typer"
 LOCAL_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", APP_DIR), APP_NAME)
 LOCAL_MODEL_DIR = os.path.join(LOCAL_DATA_DIR, "models", LOCAL_MODEL_NAME)
 LOCAL_VAD_DIR = os.path.join(LOCAL_DATA_DIR, "models", "silero-vad")
+TINYASR_MODEL_DIR = os.path.join(LOCAL_DATA_DIR, "models", "tinyasr-en-ru-uk")
 
 BASE_SYSTEM_INSTRUCTION = (
     "You are a professional transcriber. Transcribe the provided audio with perfect "
@@ -197,12 +231,12 @@ UI_STRINGS = {
         "provider_lbl": "Provider:",
         "model_lbl": "Model:",
         "device_lbl": "Device:", "device_gpu": "GPU", "device_cpu": "CPU",
-        "hotkey_lbl": "Hotkey:", "hotkey_change": "⌨ Change",
+        "hotkey_lbl": "Hotkey:", "hotkey_change": "Change",
         "language_lbl": "Language:",
         "autostart_chk": "Start with Windows",
         "history_btn": "History", "logs_btn": "Logs",
         "copy_sel": "Copy", "select_all": "Select All",
-        "hint_ptt": "Hold  [ {name} ]  to record   |   Release to transcribe & paste",
+        "hint_ptt": "Hold  [{name}]  to record   |   Release to paste",
         "hint_vad": "Voice Activated — just speak, it records automatically",
         "status_ready": "Ready",
         "status_recording": "Recording...",
@@ -211,7 +245,7 @@ UI_STRINGS = {
         "status_no_audio": "No audio.",
         "status_api_key": "Set API key first!",
         "status_api_error": "API error",
-        "status_clipboard": "Clipboard error!",
+        "status_insert_failed": "Not inserted, text is in History",
         "status_empty": "Empty response.",
         "status_ready_in": "Ready in {n}s",
         "status_retry": "Retry {attempt}/{max} in {n}s...",
@@ -235,12 +269,12 @@ UI_STRINGS = {
         "provider_lbl": "Провайдер:",
         "model_lbl": "Модель:",
         "device_lbl": "Устройство:", "device_gpu": "Видеокарта", "device_cpu": "Процессор",
-        "hotkey_lbl": "Хоткей:", "hotkey_change": "⌨ Изменить",
+        "hotkey_lbl": "Хоткей:", "hotkey_change": "Изменить",
         "language_lbl": "Язык:",
         "autostart_chk": "Запуск с Windows",
         "history_btn": "История", "logs_btn": "Логи",
         "copy_sel": "Копировать", "select_all": "Выделить всё",
-        "hint_ptt": "Держи  [ {name} ]  для записи   |   Отпусти для вставки",
+        "hint_ptt": "Держи  [{name}]  для записи   |   Отпусти для вставки",
         "hint_vad": "Голосовая активация — просто говори",
         "status_ready": "Готово",
         "status_recording": "Запись...",
@@ -249,7 +283,7 @@ UI_STRINGS = {
         "status_no_audio": "Нет аудио.",
         "status_api_key": "Сначала введи API ключ!",
         "status_api_error": "Ошибка API",
-        "status_clipboard": "Ошибка буфера!",
+        "status_insert_failed": "Не вставлено, текст в «Истории»",
         "status_empty": "Пустой ответ.",
         "status_ready_in": "Готово через {n}с",
         "status_retry": "Повтор {attempt}/{max} через {n}с...",
@@ -273,12 +307,12 @@ UI_STRINGS = {
         "provider_lbl": "Провайдер:",
         "model_lbl": "Модель:",
         "device_lbl": "Пристрій:", "device_gpu": "Відеокарта", "device_cpu": "Процесор",
-        "hotkey_lbl": "Хоткей:", "hotkey_change": "⌨ Змінити",
+        "hotkey_lbl": "Хоткей:", "hotkey_change": "Змінити",
         "language_lbl": "Мова:",
         "autostart_chk": "Запуск з Windows",
         "history_btn": "Історія", "logs_btn": "Логи",
         "copy_sel": "Копіювати", "select_all": "Виділити все",
-        "hint_ptt": "Тримай  [ {name} ]  для запису   |   Відпусти для вставки",
+        "hint_ptt": "Тримай  [{name}]  для запису   |   Відпусти для вставки",
         "hint_vad": "Голосова активація — просто говори",
         "status_ready": "Готово",
         "status_recording": "Запис...",
@@ -287,7 +321,7 @@ UI_STRINGS = {
         "status_no_audio": "Немає аудіо.",
         "status_api_key": "Спочатку введи API ключ!",
         "status_api_error": "Помилка API",
-        "status_clipboard": "Помилка буфера!",
+        "status_insert_failed": "Не вставлено, текст в «Історії»",
         "status_empty": "Порожня відповідь.",
         "status_ready_in": "Готово через {n}с",
         "status_retry": "Повтор {attempt}/{max} через {n}с...",
@@ -387,56 +421,135 @@ def _parse_hotkey_str(hotkey_str: str):
 # Helpers
 # =============================================================================
 
-TRAY_COLORS = {
-    "idle":       (59, 142, 208, 255),   # CTK blue
-    "recording":  (220, 53, 53, 255),    # red
-    "processing": (230, 126, 14, 255),   # orange
+# Значок программы по макету владельца 2026-12-08: белый микрофон на зелёном скруглённом квадрате.
+# Во время записи краснеет только головка микрофона (его слово), подставка остаётся белой;
+# во время распознавания головка жёлтая — как статус «Обработка».
+ICON_GREEN_TOP = (52, 145, 96)
+ICON_GREEN_BOTTOM = (36, 108, 73)
+ICON_STAND_COLOR = (255, 255, 255)
+ICON_CAPSULE_COLORS = {
+    "idle": (255, 255, 255),
+    "recording": (236, 64, 58),
+    "processing": (255, 170, 40),
 }
+ICON_ICO_SIZES = [256, 128, 64, 48, 32, 24, 16]
+WINDOW_ICON_SIZES = [64, 48, 32, 24, 16]
+
+# Окно по макету владельца 2026-12-08: тёмно-серая основа, поля с тонкой рамкой, зелёный —
+# только главная кнопка, отметка «Настроек» и галочка. Цвета сняты с макета.
+UI_BG = "#2d2e32"
+UI_FIELD = "#37383c"
+UI_FIELD_HOVER = "#424348"
+UI_ENTRY = "#3c3d42"
+UI_BORDER = "#4a4b50"
+UI_SEPARATOR = "#3f4044"
+UI_TEXT = "#e3e4e6"
+UI_TEXT_MUTED = "#8f9095"
+UI_TEXT_DISABLED = "#86878c"
+UI_ACCENT = "#3a7f59"
+UI_ACCENT_HOVER = "#45906a"
+UI_BUTTON_GREEN = "#558352"
+UI_BUTTON_GREEN_HOVER = "#629460"
+UI_MENU_BG = "#2f3034"
+UI_MENU_HOVER = "#46474c"
+UI_LABEL_WIDTH = 102
+UI_FIELD_SHORT = 225
+UI_FIELD_LONG = 258
+HOTKEY_CHOICES = [f"F{n}" for n in range(1, 13)]
+TRAY_ICON_SIZE = 32   # Windows уменьшает значок трея до 16-32 точек: рисуем сразу мелкую форму
+_ICON_CACHE: dict = {}
+
+
+def _draw_app_icon(size: int, state: str = "idle"):
+    """Микрофон на зелёном квадрате; рисуется вчетверо крупнее и уменьшается, чтобы края были гладкими."""
+    cached = _ICON_CACHE.get((size, state))
+    if cached is not None:
+        return cached
+    ss = 4
+    s = size * ss
+    column = Image.new("RGB", (1, s))
+    for y in range(s):
+        t = y / max(1, s - 1)
+        column.putpixel((0, y), tuple(round(a + (b - a) * t) for a, b in zip(ICON_GREEN_TOP, ICON_GREEN_BOTTOM)))
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, s - 1, s - 1], radius=round(s * 0.22), fill=255)
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    img.paste(column.resize((s, s)), (0, 0), mask)
+
+    d = ImageDraw.Draw(img)
+    stand = ICON_STAND_COLOR + (255,)
+    capsule = ICON_CAPSULE_COLORS.get(state, ICON_CAPSULE_COLORS["idle"]) + (255,)
+    # Доли стороны квадрата. Крупный значок повторяет макет; мелкому (трей, заголовок окна) микрофон
+    # крупнее и линии толще, иначе на 16-24 точках дуга сливается с головкой.
+    if size >= 48:
+        g = dict(stroke=0.052, arc_half=0.215, arc_mid=0.47, arc_bottom=0.69, base_y=0.78,
+                 base_half=0.13, cap_half=0.11, cap_top=0.18, cap_bottom=0.585)
+    else:
+        g = dict(stroke=0.09, arc_half=0.27, arc_mid=0.44, arc_bottom=0.70, base_y=0.85,
+                 base_half=0.18, cap_half=0.115, cap_top=0.1, cap_bottom=0.56)
+    w = max(ss, round(s * g["stroke"]))
+    half = w / 2
+    cx = s / 2
+    # Держатель: нижняя половина эллипса, концы на высоте середины головки.
+    arc_l, arc_r = s * (0.5 - g["arc_half"]), s * (0.5 + g["arc_half"])
+    arc_mid, arc_bottom = s * g["arc_mid"], s * g["arc_bottom"]
+    d.arc([arc_l, 2 * arc_mid - arc_bottom, arc_r, arc_bottom], 0, 180, fill=stand, width=w)
+    for x in (arc_l + half, arc_r - half):
+        d.ellipse([x - half, arc_mid - half, x + half, arc_mid + half], fill=stand)
+    base_y = s * g["base_y"]
+    d.rectangle([cx - half, arc_bottom - w, cx + half, base_y], fill=stand)
+    d.rounded_rectangle([s * (0.5 - g["base_half"]), base_y - half, s * (0.5 + g["base_half"]), base_y + half],
+                        radius=half, fill=stand)
+    cap_half = s * g["cap_half"]
+    d.rounded_rectangle([cx - cap_half, s * g["cap_top"], cx + cap_half, s * g["cap_bottom"]],
+                        radius=cap_half, fill=capsule)
+
+    icon = img.resize((size, size), Image.LANCZOS)
+    _ICON_CACHE[(size, state)] = icon
+    return icon
 
 
 def _create_tray_image(state: str = "idle"):
-    """Тёмный квадрат + цветной внутренний квадрат — в стиле CTK иконки."""
-    inner_color = TRAY_COLORS.get(state, TRAY_COLORS["idle"])
-    size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    bg = (30, 33, 48, 255)  # тёмно-синий фон, как у CTK
-    r = 10  # радиус скругления
-    try:
-        draw.rounded_rectangle([0, 0, size - 1, size - 1], radius=r, fill=bg)
-        draw.rounded_rectangle([11, 11, size - 12, size - 12], radius=6, fill=inner_color)
-    except AttributeError:
-        # Pillow < 8.2 — без скруглений
-        draw.rectangle([0, 0, size - 1, size - 1], fill=bg)
-        draw.rectangle([11, 11, size - 12, size - 12], fill=inner_color)
-    return img
+    return _draw_app_icon(TRAY_ICON_SIZE, state)
 
 
 def _generate_ico_file():
-    """Генерировать icon.ico в стиле CTK (тёмный квадрат + синий внутренний)."""
+    """icon.ico для исполняемого файла: тот же значок в покое, все стандартные размеры Windows."""
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico")
-    sizes = [(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)]
-    bg_color = (30, 33, 48, 255)       # тёмно-синий фон, как у CTK
-    inner_color = (59, 142, 208, 255)  # CTK синий
-    frames = []
-    for w, h in sizes:
-        frame = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        d = ImageDraw.Draw(frame)
-        radius = max(2, w // 10)
-        margin = max(2, w // 14)
-        inner_r = max(2, w // 16)
-        try:
-            d.rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=bg_color)
-            d.rounded_rectangle(
-                [margin, margin, w - margin - 1, h - margin - 1],
-                radius=inner_r, fill=inner_color,
-            )
-        except AttributeError:
-            d.rectangle([0, 0, w - 1, h - 1], fill=bg_color)
-            d.rectangle([margin, margin, w - margin - 1, h - margin - 1], fill=inner_color)
-        frames.append(frame)
-    frames[0].save(out, format="ICO", append_images=frames[1:], sizes=sizes)
+    frames = [_draw_app_icon(size) for size in ICON_ICO_SIZES]
+    frames[0].save(out, format="ICO", append_images=frames[1:], sizes=[(n, n) for n in ICON_ICO_SIZES])
     print(f"Icon saved: {out}")
+
+
+def _draw_line_icon(kind: str, size: int = 40):
+    """Белые контурные значки кнопок (клавиатура, часы, документ) — как на макете владельца."""
+    ss = 4
+    s = size * ss
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    color = (236, 237, 239, 255)
+    w = round(s * 0.075)
+    if kind == "keyboard":
+        d.rounded_rectangle([s * 0.06, s * 0.2, s * 0.94, s * 0.8], radius=s * 0.1, outline=color, width=w)
+        key = s * 0.075
+        for row, y in enumerate((s * 0.37, s * 0.5)):
+            for i in range(5):
+                x = s * (0.24 + i * 0.13) + (s * 0.065 if row else 0)
+                if row and i == 4:
+                    continue
+                d.rectangle([x - key / 2, y - key / 2, x + key / 2, y + key / 2], fill=color)
+        d.rounded_rectangle([s * 0.3, s * 0.6, s * 0.7, s * 0.6 + w], radius=w / 2, fill=color)
+    elif kind == "clock":
+        d.ellipse([s * 0.08, s * 0.08, s * 0.92, s * 0.92], outline=color, width=w)
+        c = s / 2
+        d.rounded_rectangle([c - w / 2, s * 0.25, c + w / 2, c + w / 2], radius=w / 2, fill=color)
+        d.line([c, c, s * 0.66, s * 0.62], fill=color, width=w)
+        d.ellipse([s * 0.66 - w / 2, s * 0.62 - w / 2, s * 0.66 + w / 2, s * 0.62 + w / 2], fill=color)
+    else:  # document
+        d.rounded_rectangle([s * 0.18, s * 0.06, s * 0.82, s * 0.94], radius=s * 0.08, outline=color, width=w)
+        for y in (0.32, 0.5, 0.68):
+            d.rounded_rectangle([s * 0.34, s * y - w / 2, s * 0.66, s * y + w / 2], radius=w / 2, fill=color)
+    return img.resize((size, size), Image.LANCZOS)
 
 
 def _rms(data: bytes) -> float:
@@ -566,17 +679,181 @@ def _get_window_title(user32, hwnd) -> str:
 # =============================================================================
 
 KEYEVENTF_KEYUP = 0x0002
-VK_CONTROL = 0x11
-VK_V = 0x56
+KEYEVENTF_UNICODE = 0x0004
+INPUT_KEYBOARD = 1
+# Клавиши-модификаторы: пока одна из них зажата, набранный символ стал бы сочетанием (Ctrl+буква).
+MODIFIER_KEYS = (0x10, 0x11, 0x12, 0x5B, 0x5C)    # Shift, Ctrl, Alt, левая и правая Win
+MODIFIER_WAIT_MS = 2000
+MODIFIER_POLL_MS = 50
+# Диктовка набирается порциями: окно успевает принять символы, интерфейс программы не замирает.
+TYPE_CHUNK_UNITS = 40
+TYPE_CHUNK_GAP_MS = 15
 
-# Clipboard Win32 constants
-CF_UNICODETEXT = 13
-GMEM_MOVEABLE = 0x0002
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.wintypes.WORD), ("wScan", ctypes.wintypes.WORD),
+                ("dwFlags", ctypes.wintypes.DWORD), ("time", ctypes.wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.wintypes.LONG), ("dy", ctypes.wintypes.LONG),
+                ("mouseData", ctypes.wintypes.DWORD), ("dwFlags", ctypes.wintypes.DWORD),
+                ("time", ctypes.wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", ctypes.wintypes.DWORD), ("wParamL", ctypes.wintypes.WORD),
+                ("wParamH", ctypes.wintypes.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    """INPUT целиком, с объединением всех трёх видов: SendInput сверяет размер (40 байт на x64).
+
+    Прежняя попытка с SendInput провалилась тихо из-за неверного размера структуры на x64.
+    """
+    _fields_ = [("type", ctypes.wintypes.DWORD), ("u", _INPUTUNION)]
+
+
+_SEND_INPUT = None
+
+
+def _send_input_fn():
+    """SendInput со своими типами: отдельный WinDLL не делит прототипы с другими модулями."""
+    global _SEND_INPUT
+    if _SEND_INPUT is None:
+        fn = ctypes.WinDLL("user32", use_last_error=True).SendInput
+        fn.restype = ctypes.wintypes.UINT
+        fn.argtypes = [ctypes.wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+        _SEND_INPUT = fn
+    return _SEND_INPUT
+
+
+def _typing_units(text: str) -> list:
+    """Единицы UTF-16 для набора. Перевод строки нажал бы Enter (в чатах это отправка),
+    табуляция увела бы фокус: оба становятся пробелом."""
+    clean = re.sub(r"\r\n|[\r\n\t]", " ", text)
+    data = clean.encode("utf-16-le")
+    return [int.from_bytes(data[i:i + 2], "little") for i in range(0, len(data), 2)]
+
+
+def _typing_chunks(units: list, size: int = TYPE_CHUNK_UNITS) -> list:
+    """Порции, не разрывающие суррогатную пару (символ вне BMP — две единицы подряд)."""
+    chunks, start = [], 0
+    while start < len(units):
+        end = min(start + size, len(units))
+        if end < len(units) and 0xD800 <= units[end - 1] <= 0xDBFF:
+            end += 1
+        chunks.append(units[start:end])
+        start = end
+    return chunks
+
+
+def _unicode_inputs(units: list):
+    """По паре событий на единицу UTF-16: нажатие и отпускание с KEYEVENTF_UNICODE."""
+    events = (_INPUT * (2 * len(units)))()
+    for i, unit in enumerate(units):
+        for j, flags in enumerate((KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)):
+            event = events[2 * i + j]
+            event.type = INPUT_KEYBOARD
+            event.u.ki.wVk = 0
+            event.u.ki.wScan = unit
+            event.u.ki.dwFlags = flags
+    return events
 
 
 # =============================================================================
 # Application
 # =============================================================================
+
+def _tinyasr_dll_path() -> str:
+    """tinyasr.dll: в собранной программе — среди распакованных файлов, иначе рядом с voice_typer.py."""
+    return os.path.join(getattr(sys, "_MEIPASS", APP_DIR), TINYASR_DLL_NAME)
+
+
+class _TinyAsrModel:
+    """Распознавание Телеграма через C-интерфейс tinyasr (include/tinyasr.h его репозитория).
+
+    Модели общие, а объект одной записи (tinyasr_file) не потокобезопасен, поэтому каждый вызов
+    создаёт и освобождает свой. Длинную запись движок сам режет встроенным Silero VAD.
+    """
+
+    # Telegram Desktop подкладывает 160 мс тишины, когда речь начинается сразу (speech_transcriber.cpp,
+    # «Keep the first word», 2026-11-30): без неё движок теряет первое слово. Замер 2026-12-07 на 81
+    # записи голоса владельца: без подкладки 54 ошибки на 1814 слов, с подкладкой 42 (GigaAM — 55).
+    LEAD_SAMPLES = 160 * SAMPLE_RATE // 1000
+
+    def __init__(self, dll_path: str, asr_bytes: bytes, vad_bytes: bytes, threads: int, langs: str):
+        lib = ctypes.CDLL(dll_path)
+        handle, size = ctypes.c_void_p, ctypes.c_size_t
+        lib.tinyasr_version.restype = ctypes.c_uint32
+        lib.tinyasr_version.argtypes = []
+        lib.tinyasr_load.restype = handle
+        lib.tinyasr_load.argtypes = [ctypes.c_char_p, size, ctypes.c_char_p, size, ctypes.c_char_p, size]
+        lib.tinyasr_free.restype = None
+        lib.tinyasr_free.argtypes = [handle]
+        lib.tinyasr_set_threads.restype = None
+        lib.tinyasr_set_threads.argtypes = [handle, ctypes.c_uint32]
+        lib.tinyasr_file_new.restype = handle
+        lib.tinyasr_file_new.argtypes = [handle, ctypes.POINTER(ctypes.c_float), size, ctypes.c_char_p, ctypes.c_uint32]
+        lib.tinyasr_file_next.restype = ctypes.c_char_p
+        lib.tinyasr_file_next.argtypes = [handle]
+        lib.tinyasr_file_free.restype = None
+        lib.tinyasr_file_free.argtypes = [handle]
+
+        err = ctypes.create_string_buffer(512)
+        models = lib.tinyasr_load(asr_bytes, len(asr_bytes), vad_bytes, len(vad_bytes), err, len(err))
+        if not models:
+            raise RuntimeError(f"tinyasr_load failed: {err.value.decode('utf-8', 'replace')}")
+        lib.tinyasr_set_threads(models, threads)
+        self._lib = lib
+        self._models = models
+        self._langs = langs.encode("ascii")
+        self.version = lib.tinyasr_version()
+
+    def recognize(self, waveform, sample_rate: int = SAMPLE_RATE) -> str:
+        if sample_rate != SAMPLE_RATE:
+            raise ValueError(f"tinyasr expects {SAMPLE_RATE} Hz audio, got {sample_rate}")
+        pcm = np.concatenate([np.zeros(self.LEAD_SAMPLES, dtype=np.float32),
+                              np.asarray(waveform, dtype=np.float32)])
+        pass_handle = self._lib.tinyasr_file_new(
+            self._models, pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), pcm.size, self._langs, 0
+        )
+        if not pass_handle:
+            raise RuntimeError("tinyasr_file_new failed")
+        words = []
+        try:
+            while True:
+                piece = self._lib.tinyasr_file_next(pass_handle)
+                if piece is None:
+                    break
+                words.extend(word["text"] for word in json.loads(piece.decode("utf-8")))
+        finally:
+            self._lib.tinyasr_file_free(pass_handle)
+        return " ".join(word for word in words if word.strip())
+
+    def __del__(self):
+        models, self._models = getattr(self, "_models", None), None
+        if models:
+            try:
+                self._lib.tinyasr_free(models)
+            except Exception:
+                pass
+
+
+class _TinyAsrLong:
+    """Длинный путь для tinyasr: движок сам делит запись, поэтому весь текст — один отрезок."""
+
+    def __init__(self, model: _TinyAsrModel):
+        self._model = model
+
+    def recognize(self, waveform, sample_rate: int = SAMPLE_RATE) -> list:
+        return [SimpleNamespace(text=self._model.recognize(waveform, sample_rate=sample_rate))]
+
 
 class _LiveTranscription:
     """Черновик распознавания, который копится во время записи Push-to-Talk."""
@@ -613,6 +890,7 @@ class VoiceTyperApp:
         self._shutdown = threading.Event()
         self._vad_thread = None
         self._record_thread = None
+        self._record_until = None   # Push-to-Talk: до какого момента дописывать звук после отпускания
         self._live = None
 
         # Локальная модель грузится один раз и остаётся в памяти между диктовками.
@@ -626,6 +904,8 @@ class VoiceTyperApp:
         self._local_state_lock = threading.Lock()
         self._local_device = DEFAULT_LOCAL_DEVICE   # выбранное устройство
         self._local_loaded_device = ""              # выбор, под который собрана текущая модель
+        self._local_engine = DEFAULT_LOCAL_ENGINE   # выбранная локальная модель: GigaAM или Телеграм
+        self._local_loaded_engine = ""              # модель, которая сейчас загружена
         self._local_loader_busy = False             # поток загрузки жив; смену устройства он подхватит сам
 
         # Провайдеры транскрипции — Gemini и Groq хранятся независимо
@@ -671,12 +951,18 @@ class VoiceTyperApp:
 
         self.root = ctk.CTk()
         self.root.title(WINDOW_TITLE)
-        self.root.geometry("480x556")
+        self.root.geometry("480x570")
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self._minimize_to_tray)
+        self._window_icon_photos = {}
+        self._window_icon_state = None
+        self._tray_state = "idle"
 
         self._build_gui()
         self._build_overlay()
+        self._apply_window_icon()
+        # CustomTkinter через 200 мс ставит окну свой значок — возвращаем наш поверх него.
+        self.root.after(400, self._reapply_window_icon)
         self._load_settings()
         self._apply_mode()
         self._start_tray()
@@ -780,202 +1066,260 @@ class VoiceTyperApp:
     # GUI
     # =====================================================================
 
+    def _font(self, size: int, weight: str = "normal"):
+        return ctk.CTkFont(size=size, weight=weight)
+
+    def _separator(self, parent, pady):
+        tk.Frame(parent, height=1, bg=UI_SEPARATOR, bd=0, highlightthickness=0).pack(fill="x", pady=pady)
+
+    def _secondary_button(self, parent, text, width, command, image=None, height=30):
+        return ctk.CTkButton(
+            parent, text=text, width=width, height=height, command=command, image=image,
+            compound="left", corner_radius=7, border_width=1, border_color=UI_BORDER,
+            fg_color=UI_FIELD, hover_color=UI_FIELD_HOVER, text_color=UI_TEXT,
+            text_color_disabled=UI_TEXT_DISABLED, font=self._font(14),
+        )
+
+    def _settings_row(self, parent, label_key):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", pady=2)
+        label = ctk.CTkLabel(
+            row, text=self._s(label_key), width=UI_LABEL_WIDTH, anchor="w",
+            font=self._font(14), text_color=UI_TEXT,
+        )
+        label.pack(side="left", padx=(2, 0))
+        return row, label
+
+    def _dropdown(self, parent, variable, values, width, command):
+        """Выпадающий список макета: заливка поля и тонкая рамка вокруг (у CTkOptionMenu своей рамки нет)."""
+        shell = ctk.CTkFrame(
+            parent, fg_color=UI_FIELD, border_width=1, border_color=UI_BORDER,
+            corner_radius=7, width=width, height=28,
+        )
+        shell.pack(side="left")
+        shell.pack_propagate(False)
+        menu = ctk.CTkOptionMenu(
+            shell, variable=variable, values=values, width=width - 2, height=26, corner_radius=6,
+            fg_color=UI_FIELD, button_color=UI_FIELD, button_hover_color=UI_FIELD_HOVER,
+            text_color=UI_TEXT, text_color_disabled=UI_TEXT_DISABLED, font=self._font(14),
+            dropdown_fg_color=UI_MENU_BG, dropdown_hover_color=UI_MENU_HOVER,
+            dropdown_text_color=UI_TEXT, dropdown_font=self._font(14),
+            anchor="w", dynamic_resizing=False, command=command,
+        )
+        menu.pack(padx=1, pady=1)
+        return menu
+
     def _build_gui(self):
-        pad = dict(padx=20)
+        self.root.configure(fg_color=UI_BG)
+        self._btn_icons = {
+            kind: ctk.CTkImage(light_image=_draw_line_icon(kind), dark_image=_draw_line_icon(kind), size=(20, 20))
+            for kind in ("keyboard", "clock", "document")
+        }
+        body = ctk.CTkFrame(self.root, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=22)
 
         ctk.CTkLabel(
-            self.root, text="Voice Typer",
-            font=ctk.CTkFont(size=24, weight="bold"),
-        ).pack(pady=(16, 2), **pad)
+            body, text="Voice Typer", font=self._font(29, "bold"), text_color=UI_TEXT,
+        ).pack(pady=(20, 0))
         self._lbl_subtitle = ctk.CTkLabel(
-            self.root, text=self._s("subtitle"),
-            font=ctk.CTkFont(size=12), text_color="gray",
+            body, text=self._s("subtitle"), font=self._font(14), text_color=UI_TEXT_MUTED,
         )
-        self._lbl_subtitle.pack(pady=(0, 12), **pad)
+        self._lbl_subtitle.pack(pady=(0, 14))
+        self._separator(body, pady=0)
 
         # API Key
-        key_frame = ctk.CTkFrame(self.root)
-        key_frame.pack(fill="x", **pad, pady=(0, 6))
-        self._lbl_api_key = ctk.CTkLabel(key_frame, text=self._s("api_key_lbl"))
-        self._lbl_api_key.pack(side="left", padx=(12, 8), pady=8)
+        key_frame = ctk.CTkFrame(body, fg_color="transparent")
+        key_frame.pack(fill="x", pady=13)
+        self._lbl_api_key = ctk.CTkLabel(
+            key_frame, text=self._s("api_key_lbl"), font=self._font(14), text_color=UI_TEXT,
+        )
+        self._lbl_api_key.pack(side="left", padx=(2, 8))
         self.api_key_var = ctk.StringVar()
         self.api_key_entry = ctk.CTkEntry(
-            key_frame, textvariable=self.api_key_var, show="*",
+            key_frame, textvariable=self.api_key_var, show="•",
             placeholder_text=self._s("local_key_hint"), state="disabled",
+            height=30, corner_radius=7, border_width=1, fg_color=UI_ENTRY,
+            border_color=UI_BORDER, text_color=UI_TEXT, placeholder_text_color=UI_TEXT_MUTED,
+            font=self._font(14),
         )
-        self.api_key_entry.pack(side="left", fill="x", expand=True, pady=8)
+        self.api_key_entry.pack(side="left", fill="x", expand=True)
         self.api_key_entry.bind("<FocusOut>", self._on_api_key_changed)
         self.api_key_entry.bind("<Return>", self._on_api_key_changed)
         self._btn_paste = ctk.CTkButton(
-            key_frame, text=self._s("paste_btn"), width=60,
+            key_frame, text=self._s("paste_btn"), width=74, height=30, corner_radius=7,
+            fg_color=UI_BUTTON_GREEN, hover_color=UI_BUTTON_GREEN_HOVER, text_color="#f1f5f0",
+            text_color_disabled="#b9cbb7", font=self._font(14),
             command=self._paste_api_key,
         )
-        self._btn_paste.pack(side="left", padx=(4, 0), pady=8)
+        self._btn_paste.pack(side="left", padx=(7, 0))
         self._key_visible = False
-        self._btn_toggle = ctk.CTkButton(
-            key_frame, text=self._s("show_btn"), width=60,
-            command=self._toggle_key_vis,
+        self._btn_toggle = self._secondary_button(
+            key_frame, text=self._s("show_btn"), width=74, command=self._toggle_key_vis,
         )
-        self._btn_toggle.pack(side="left", padx=(4, 12), pady=8)
+        self._btn_toggle.pack(side="left", padx=(6, 0))
+        self._separator(body, pady=0)
 
-        # Settings panel
-        sf = ctk.CTkFrame(self.root)
-        sf.pack(fill="x", **pad, pady=(0, 4))
-        self._lbl_settings = ctk.CTkLabel(
-            sf, text=self._s("settings_lbl"),
-            font=ctk.CTkFont(size=14, weight="bold"),
+        # Settings: заголовок с зелёной отметкой слева
+        head = ctk.CTkFrame(body, fg_color="transparent")
+        head.pack(fill="x", pady=(14, 7))
+        ctk.CTkFrame(head, width=4, height=19, corner_radius=2, fg_color=UI_ACCENT).pack(
+            side="left", padx=(2, 10),
         )
-        self._lbl_settings.pack(pady=(8, 4), padx=12, anchor="w")
+        self._lbl_settings = ctk.CTkLabel(
+            head, text=self._s("settings_lbl"), font=self._font(18, "bold"), text_color=UI_TEXT,
+        )
+        self._lbl_settings.pack(side="left")
+
+        settings = ctk.CTkFrame(body, fg_color="transparent")
+        settings.pack(fill="x")
 
         # Mode
-        r0 = ctk.CTkFrame(sf, fg_color="transparent")
-        r0.pack(fill="x", padx=12, pady=(0, 4))
-        self._lbl_mode = ctk.CTkLabel(r0, text=self._s("mode_lbl"), width=100, anchor="w")
-        self._lbl_mode.pack(side="left")
+        self._row_mode, self._lbl_mode = self._settings_row(settings, "mode_lbl")
         self.mode_var = ctk.StringVar(value="Push-to-Talk")
-        ctk.CTkOptionMenu(
-            r0, variable=self.mode_var,
-            values=["Push-to-Talk", "Voice Activated"], width=160,
-            command=self._on_mode_changed,
-        ).pack(side="left")
+        self._dropdown(
+            self._row_mode, self.mode_var, ["Push-to-Talk", "Voice Activated"], UI_FIELD_SHORT,
+            self._on_mode_changed,
+        )
 
-        # Provider (Gemini / Groq)
-        r_provider = ctk.CTkFrame(sf, fg_color="transparent")
-        r_provider.pack(fill="x", padx=12, pady=(0, 4))
-        self._lbl_provider = ctk.CTkLabel(r_provider, text=self._s("provider_lbl"), width=100, anchor="w")
-        self._lbl_provider.pack(side="left")
+        # Hotkey: список частых клавиш и захват любого сочетания кнопкой «Изменить»
+        self.hotkey_row, self._lbl_hotkey = self._settings_row(settings, "hotkey_lbl")
+        self.hotkey_var = ctk.StringVar(value="F8")
+        self._hotkey_menu = self._dropdown(
+            self.hotkey_row, self.hotkey_var, list(HOTKEY_CHOICES), UI_FIELD_SHORT,
+            self._on_hotkey_selected,
+        )
+        self.hotkey_capture_btn = self._secondary_button(
+            self.hotkey_row, text=self._s("hotkey_change"), width=104, height=28,
+            command=self._start_hotkey_capture, image=self._btn_icons["keyboard"],
+        )
+        self.hotkey_capture_btn.pack(side="left", padx=(7, 0))
+
+        # Provider (Local / Groq / Gemini)
+        r_provider, self._lbl_provider = self._settings_row(settings, "provider_lbl")
         self.provider_var = ctk.StringVar(value=DEFAULT_PROVIDER)
-        ctk.CTkOptionMenu(
-            r_provider, variable=self.provider_var,
-            values=AVAILABLE_PROVIDERS, width=160,
-            command=self._on_provider_changed,
-        ).pack(side="left")
+        self._dropdown(
+            r_provider, self.provider_var, AVAILABLE_PROVIDERS, UI_FIELD_SHORT, self._on_provider_changed,
+        )
 
         # Model (список зависит от провайдера — меняется через _on_provider_changed)
-        r_model = ctk.CTkFrame(sf, fg_color="transparent")
-        r_model.pack(fill="x", padx=12, pady=(0, 4))
-        self._lbl_model = ctk.CTkLabel(r_model, text=self._s("model_lbl"), width=100, anchor="w")
-        self._lbl_model.pack(side="left")
+        r_model, self._lbl_model = self._settings_row(settings, "model_lbl")
         self.model_var = ctk.StringVar(value=LOCAL_MODEL_LABEL)
-        self._model_menu = ctk.CTkOptionMenu(
-            r_model, variable=self.model_var,
-            values=[LOCAL_MODEL_LABEL], width=220,
-            command=self._on_model_changed,
+        self._model_menu = self._dropdown(
+            r_model, self.model_var, [LOCAL_MODEL_LABEL], UI_FIELD_LONG, self._on_model_changed,
         )
-        self._model_menu.pack(side="left")
 
         # Device — где работает локальная модель (для облачных провайдеров меню отключено)
-        r_device = ctk.CTkFrame(sf, fg_color="transparent")
-        r_device.pack(fill="x", padx=12, pady=(0, 4))
-        self._lbl_device = ctk.CTkLabel(r_device, text=self._s("device_lbl"), width=100, anchor="w")
-        self._lbl_device.pack(side="left")
+        r_device, self._lbl_device = self._settings_row(settings, "device_lbl")
         self.device_var = ctk.StringVar(value=self._device_label(self._local_device))
-        self._device_menu = ctk.CTkOptionMenu(
-            r_device, variable=self.device_var,
-            values=[self._device_label(d) for d in LOCAL_DEVICES], width=160,
-            command=self._on_device_changed,
+        self._device_menu = self._dropdown(
+            r_device, self.device_var, [self._device_label(d) for d in LOCAL_DEVICES], UI_FIELD_LONG,
+            self._on_device_changed,
         )
-        self._device_menu.pack(side="left")
-
-        # Hotkey — capture-режим
-        self.hotkey_row = ctk.CTkFrame(sf, fg_color="transparent")
-        self.hotkey_row.pack(fill="x", padx=12, pady=(0, 4))
-        self._lbl_hotkey = ctk.CTkLabel(
-            self.hotkey_row, text=self._s("hotkey_lbl"), width=100, anchor="w",
-        )
-        self._lbl_hotkey.pack(side="left")
-        self.hotkey_var = ctk.StringVar(value="F8")
-        self.hotkey_display = ctk.CTkLabel(
-            self.hotkey_row, textvariable=self.hotkey_var,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            width=110, anchor="w",
-        )
-        self.hotkey_display.pack(side="left", padx=(0, 8))
-        self.hotkey_capture_btn = ctk.CTkButton(
-            self.hotkey_row, text=self._s("hotkey_change"), width=110,
-            command=self._start_hotkey_capture,
-        )
-        self.hotkey_capture_btn.pack(side="left")
 
         # Language (UI language)
-        r2 = ctk.CTkFrame(sf, fg_color="transparent")
-        r2.pack(fill="x", padx=12, pady=(0, 4))
-        self._lbl_language = ctk.CTkLabel(r2, text=self._s("language_lbl"), width=100, anchor="w")
-        self._lbl_language.pack(side="left")
+        r_language, self._lbl_language = self._settings_row(settings, "language_lbl")
         self.language_var = ctk.StringVar(value="English")
-        ctk.CTkOptionMenu(
-            r2, variable=self.language_var,
-            values=["English", "Russian", "Ukrainian"], width=120,
-            command=self._on_language_changed,
-        ).pack(side="left")
+        self._dropdown(
+            r_language, self.language_var, ["English", "Russian", "Ukrainian"], UI_FIELD_LONG,
+            self._on_language_changed,
+        )
 
         # Autostart
-        r3 = ctk.CTkFrame(sf, fg_color="transparent")
-        r3.pack(fill="x", padx=12, pady=(0, 8))
         self.autostart_var = ctk.BooleanVar(value=False)
         self._chk_autostart = ctk.CTkCheckBox(
-            r3, text=self._s("autostart_chk"), variable=self.autostart_var,
-            command=self._on_autostart_changed,
+            settings, text=self._s("autostart_chk"), variable=self.autostart_var,
+            command=self._on_autostart_changed, checkbox_width=24, checkbox_height=24,
+            corner_radius=6, border_width=2, border_color=UI_BORDER, fg_color=UI_ACCENT,
+            hover_color=UI_ACCENT_HOVER, checkmark_color="#ffffff", text_color=UI_TEXT,
+            font=self._font(14),
         )
-        self._chk_autostart.pack(side="left")
+        self._chk_autostart.pack(anchor="w", padx=(2, 0), pady=(6, 11))
+        self._separator(body, pady=0)
 
         # Hint
         self.hint_label = ctk.CTkLabel(
-            self.root, text="", font=ctk.CTkFont(size=13), text_color="gray",
+            body, text="", font=self._font(14), text_color=UI_TEXT_MUTED,
         )
-        self.hint_label.pack(pady=(6, 4), **pad)
+        self.hint_label.pack(pady=(12, 2))
 
-        # Status
-        self.status_label = ctk.CTkLabel(
-            self.root, text=self._s("status_ready"),
-            font=ctk.CTkFont(size=16, weight="bold"), text_color="#4CAF50",
+        # Status: цветная точка и текст одного цвета
+        status_row = ctk.CTkFrame(body, fg_color="transparent")
+        status_row.pack(pady=(0, 8))
+        self._status_dot = ctk.CTkLabel(
+            status_row, text="●", font=self._font(17), text_color="#4CAF50",
         )
-        self.status_label.pack(pady=(2, 6))
+        self._status_dot.pack(side="left", padx=(0, 8))
+        self.status_label = ctk.CTkLabel(
+            status_row, text=self._s("status_ready"),
+            font=self._font(18, "bold"), text_color="#4CAF50",
+        )
+        self.status_label.pack(side="left")
 
         # History + Logs
-        btn_row = ctk.CTkFrame(self.root, fg_color="transparent")
-        btn_row.pack(fill="x", **pad, pady=(0, 12))
-        self._btn_history = ctk.CTkButton(
-            btn_row, text=self._s("history_btn"), width=200,
-            command=self._show_history,
+        btn_row = ctk.CTkFrame(body, fg_color="transparent")
+        btn_row.pack(fill="x", pady=(0, 20))
+        btn_row.grid_columnconfigure((0, 1), weight=1, uniform="buttons")
+        self._btn_history = self._secondary_button(
+            btn_row, text=self._s("history_btn"), width=200, height=32,
+            command=self._show_history, image=self._btn_icons["clock"],
         )
-        self._btn_history.pack(side="left", expand=True, padx=(0, 6))
-        self._btn_logs = ctk.CTkButton(
-            btn_row, text=self._s("logs_btn"), width=200,
-            command=self._show_logs,
+        self._btn_history.grid(row=0, column=0, sticky="ew", padx=(0, 7))
+        self._btn_logs = self._secondary_button(
+            btn_row, text=self._s("logs_btn"), width=200, height=32,
+            command=self._show_logs, image=self._btn_icons["document"],
         )
-        self._btn_logs.pack(side="left", expand=True, padx=(6, 0))
+        self._btn_logs.grid(row=0, column=1, sticky="ew", padx=(7, 0))
+
+    def _apply_window_icon(self, state: str = "idle"):
+        """Значок окна (заголовок и панель задач) — тот же, что в трее, со своим состоянием."""
+        if self._window_icon_state == state:
+            return
+        photos = self._window_icon_photos.get(state)
+        if photos is None:
+            photos = [ImageTk.PhotoImage(_draw_app_icon(size, state), master=self.root)
+                      for size in WINDOW_ICON_SIZES]
+            self._window_icon_photos[state] = photos
+        try:
+            self.root.wm_iconphoto(False, *photos)
+            self._window_icon_state = state
+        except tk.TclError:
+            pass
+
+    def _reapply_window_icon(self):
+        self._window_icon_state = None
+        self._apply_window_icon(self._tray_state)
 
     # =====================================================================
     # Overlay (History / Logs)
     # =====================================================================
 
     def _build_overlay(self):
-        self._overlay_frame = ctk.CTkFrame(self.root, corner_radius=0)
+        self._overlay_frame = ctk.CTkFrame(self.root, corner_radius=0, fg_color=UI_BG)
         header = ctk.CTkFrame(self._overlay_frame, fg_color="transparent")
-        header.pack(fill="x", padx=10, pady=(8, 4))
+        header.pack(fill="x", padx=14, pady=(12, 8))
         self._overlay_title = ctk.CTkLabel(
-            header, text="", font=ctk.CTkFont(size=16, weight="bold"),
+            header, text="", font=self._font(19, "bold"), text_color=UI_TEXT,
         )
         self._overlay_title.pack(side="left")
-        ctk.CTkButton(
-            header, text="✕", width=32, height=28,
-            command=self._close_overlay,
+        self._secondary_button(
+            header, text="✕", width=34, height=30, command=self._close_overlay,
         ).pack(side="right")
 
         # Обычный tkinter.Text — надёжное выделение и Ctrl+C
-        text_frame = tk.Frame(self._overlay_frame, bg="#2b2b2b")
-        text_frame.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        scrollbar = tk.Scrollbar(text_frame)
+        text_frame = tk.Frame(self._overlay_frame, bg=UI_FIELD, highlightthickness=1,
+                              highlightbackground=UI_BORDER, highlightcolor=UI_BORDER)
+        text_frame.pack(fill="both", expand=True, padx=14, pady=(0, 14))
+        scrollbar = ctk.CTkScrollbar(text_frame, fg_color=UI_FIELD, button_color=UI_BORDER,
+                                     button_hover_color=UI_TEXT_DISABLED)
         scrollbar.pack(side="right", fill="y")
         self._overlay_text = tk.Text(
             text_frame,
             font=("Consolas", 12),
             wrap="word",
-            bg="#2b2b2b",
-            fg="#DCE4EE",
-            insertbackground="#DCE4EE",
-            selectbackground="#1f538d",
+            bg=UI_FIELD,
+            fg=UI_TEXT,
+            insertbackground=UI_TEXT,
+            selectbackground=UI_ACCENT,
             selectforeground="white",
             yscrollcommand=scrollbar.set,
             relief="flat",
@@ -984,7 +1328,7 @@ class VoiceTyperApp:
             pady=4,
         )
         self._overlay_text.pack(side="left", fill="both", expand=True)
-        scrollbar.config(command=self._overlay_text.yview)
+        scrollbar.configure(command=self._overlay_text.yview)
         # Readonly: блокировать редактирование, разрешить выделение и копирование
         self._overlay_text.bind("<Key>", self._on_overlay_key)
         self._overlay_text.bind("<Control-c>", self._on_overlay_copy)
@@ -1103,11 +1447,22 @@ class VoiceTyperApp:
 
     def _toggle_key_vis(self):
         self._key_visible = not self._key_visible
-        self.api_key_entry.configure(show="" if self._key_visible else "*")
+        self.api_key_entry.configure(show="" if self._key_visible else "•")
         self._btn_toggle.configure(text=self._s("hide_btn" if self._key_visible else "show_btn"))
 
     def _on_model_changed(self, value):
         if self._provider == LOCAL_PROVIDER:
+            engine = next((e for e in LOCAL_ENGINES if LOCAL_ENGINE_LABELS[e] == value), None)
+            if engine is None:
+                return
+            with self._local_state_lock:
+                if engine == self._local_engine:
+                    return
+                self._local_engine = engine
+            self._log("info", f"Local model changed to: {engine}")
+            self._apply_provider_ui()
+            self._auto_save()
+            self._start_local_model_load()
             return
         if self._provider == "Groq":
             self._groq_model = value
@@ -1141,10 +1496,12 @@ class VoiceTyperApp:
             self._start_local_model_load()
 
     def _apply_provider_ui(self):
-        self._device_menu.configure(state="normal" if self._provider == LOCAL_PROVIDER else "disabled")
+        # Модель Телеграма работает только на процессоре — выбор устройства относится к GigaAM.
+        device_choice = self._provider == LOCAL_PROVIDER and self._local_engine == LOCAL_ENGINE_GIGAAM
+        self._device_menu.configure(state="normal" if device_choice else "disabled")
         if self._provider == LOCAL_PROVIDER:
-            self._model_menu.configure(values=[LOCAL_MODEL_LABEL])
-            self.model_var.set(LOCAL_MODEL_LABEL)
+            self._model_menu.configure(values=[LOCAL_ENGINE_LABELS[e] for e in LOCAL_ENGINES])
+            self.model_var.set(LOCAL_ENGINE_LABELS[self._local_engine])
             self.api_key_var.set("")
             self.api_key_entry.configure(
                 state="disabled", placeholder_text=self._s("local_key_hint")
@@ -1183,10 +1540,7 @@ class VoiceTyperApp:
         if value == "Voice Activated":
             self.hotkey_row.pack_forget()
         else:
-            self.hotkey_row.pack(
-                fill="x", padx=12, pady=(0, 4),
-                after=self.hotkey_row.master.winfo_children()[1],
-            )
+            self.hotkey_row.pack(fill="x", pady=2, after=self._row_mode)
         self._mode = value
         self._apply_mode()
         self._update_hint()
@@ -1221,6 +1575,7 @@ class VoiceTyperApp:
                     "settings_version": SETTINGS_VERSION,
                     "provider": self.provider_var.get(),
                     "local_device": self._local_device,
+                    "local_model": self._local_engine,
                     "gemini_api_key": self._gemini_api_key,
                     "groq_api_key": self._groq_api_key,
                     "gemini_model": self._gemini_model,
@@ -1249,6 +1604,7 @@ class VoiceTyperApp:
         self._status_fmt = dict(fmt)
         text = self._s(key, **fmt)
         self.status_label.configure(text=text, text_color=color)
+        self._status_dot.configure(text_color=color)
         # Определяем состояние трея
         if tray_state:
             state = tray_state
@@ -1261,6 +1617,9 @@ class VoiceTyperApp:
         self._set_tray_state(state)
 
     def _set_tray_state(self, state: str):
+        """Значок в трее и у окна: во время записи краснеет головка микрофона. Только главный поток."""
+        self._tray_state = state
+        self._apply_window_icon(state)
         if self._tray_icon:
             try:
                 self._tray_icon.icon = _create_tray_image(state)
@@ -1285,6 +1644,7 @@ class VoiceTyperApp:
     # =====================================================================
 
     def _start_hotkey_capture(self):
+        self._hotkey_before_capture = self.hotkey_var.get()
         self.hotkey_var.set(self._s("capture_prompt"))
         self.hotkey_capture_btn.configure(state="disabled")
         self._capture_modifiers = set()
@@ -1309,13 +1669,25 @@ class VoiceTyperApp:
     def _cancel_hotkey_capture(self):
         current = self.hotkey_var.get()
         if current == self._s("capture_prompt"):
-            self.hotkey_var.set("F8")
+            # Список клавиш показывает значение: после отмены — прежняя клавиша, а не всегда F8.
+            self.hotkey_var.set(getattr(self, "_hotkey_before_capture", "") or "F8")
         self.hotkey_capture_btn.configure(state="normal")
+
+    def _sync_hotkey_menu(self):
+        """В списке клавиш F1-F12; сочетание, пойманное кнопкой «Изменить», добавляется в его конец."""
+        current = self.hotkey_var.get()
+        extra = [current] if current and current not in HOTKEY_CHOICES else []
+        self._hotkey_menu.configure(values=HOTKEY_CHOICES + extra)
+
+    def _on_hotkey_selected(self, value):
+        key, mods = _parse_hotkey_str(value)
+        self._apply_captured_hotkey(key, sorted(mods), value)
 
     def _apply_captured_hotkey(self, key, mods: list, hotkey_str: str):
         self._hotkey_key = key
         self._hotkey_modifiers = set(mods)
         self.hotkey_var.set(hotkey_str)
+        self._sync_hotkey_menu()
         self.hotkey_capture_btn.configure(state="normal")
         self._pressed_modifiers.clear()
         self._apply_mode()
@@ -1395,11 +1767,14 @@ class VoiceTyperApp:
         # Нет поля в старых настройках — видеокарта; без неё загрузка сама перейдёт на процессор.
         device = data.get("local_device", DEFAULT_LOCAL_DEVICE)
         self._local_device = device if device in LOCAL_DEVICES else DEFAULT_LOCAL_DEVICE
+        engine = data.get("local_model", DEFAULT_LOCAL_ENGINE)
+        self._local_engine = engine if engine in LOCAL_ENGINES else DEFAULT_LOCAL_ENGINE
         self._apply_provider_ui()
 
         hotkey_str = data.get("hotkey", "F8")
         self._hotkey_key, self._hotkey_modifiers = _parse_hotkey_str(hotkey_str)
         self.hotkey_var.set(hotkey_str)
+        self._sync_hotkey_menu()
 
         # Language = UI language; old "Auto" → "English"
         lang = data.get("language", "English")
@@ -1451,11 +1826,20 @@ class VoiceTyperApp:
     # Local GigaAM model
     # =====================================================================
 
+    def _local_choice_loaded(self, engine: str, device: str) -> bool:
+        """Совпадает ли выбор (модель и устройство) с тем, под который собрана модель; у модели
+        Телеграма устройство одно — процессор, поэтому для неё сверяется только сама модель."""
+        if engine != self._local_engine:
+            return False
+        return engine == LOCAL_ENGINE_TINYASR or device == self._local_device
+
     def _start_local_model_load(self):
         with self._local_state_lock:
             if self._local_loader_busy:
-                return  # поток загрузки сверит выбранное устройство перед выходом
-            if self._local_state == "ready" and self._local_loaded_device == self._local_device:
+                return  # поток загрузки сверит выбранные модель и устройство перед выходом
+            if self._local_state == "ready" and self._local_choice_loaded(
+                self._local_loaded_engine, self._local_loaded_device
+            ):
                 return
             # Смена устройства у готовой модели: прежняя продолжает распознавать, пока грузится новая.
             if self._local_state != "ready":
@@ -1473,7 +1857,7 @@ class VoiceTyperApp:
         )
         self._local_load_thread.start()
 
-    def _ensure_local_model_files(self, directory, repo, revision, files):
+    def _ensure_local_model_files(self, directory, repo, revision, files, url_template=None):
         os.makedirs(directory, exist_ok=True)
         for filename, expected_hash in files.items():
             target = os.path.join(directory, filename)
@@ -1483,7 +1867,10 @@ class VoiceTyperApp:
                 raise RuntimeError("application is shutting down")
 
             temp_path = target + ".download"
-            url = f"https://huggingface.co/{repo}/resolve/{revision}/{filename}?download=true"
+            if url_template:
+                url = url_template.format(repo=repo, revision=revision, filename=filename)
+            else:
+                url = f"https://huggingface.co/{repo}/resolve/{revision}/{filename}?download=true"
             self._log("info", f"Downloading local model file: {filename}")
             try:
                 request = urllib.request.Request(url, headers={"User-Agent": "VoiceTyper/2"})
@@ -1508,17 +1895,20 @@ class VoiceTyperApp:
                         pass
 
     def _load_local_model(self):
-        # Устройство могли сменить во время загрузки: тогда модель собирается заново. Флаг загрузчика
-        # снимается под тем же замком, где сверяется выбор, чтобы смена в этот момент не потерялась.
+        # Модель или устройство могли сменить во время загрузки: тогда модель собирается заново. Флаг
+        # загрузчика снимается под тем же замком, где сверяется выбор, чтобы смена в этот момент не потерялась.
         try:
             while True:
-                device = self._local_device
+                engine, device = self._local_engine, self._local_device
                 self._load_local_model_on(device)
                 with self._local_state_lock:
-                    if device == self._local_device or self._shutdown.is_set():
+                    if self._local_choice_loaded(engine, device) or self._shutdown.is_set():
                         self._local_loader_busy = False
                         return
-                self._log("info", f"Local device changed during load, reloading on {self._local_device}")
+                self._log(
+                    "info",
+                    f"Local choice changed during load, reloading {self._local_engine} on {self._local_device}",
+                )
         except BaseException:
             with self._local_state_lock:
                 self._local_loader_busy = False
@@ -1583,23 +1973,46 @@ class VoiceTyperApp:
         # Первый запуск закрепляет быструю длину — делаем его сразу, а не на первой фразе.
         model.recognize(np.zeros(SAMPLE_RATE, dtype=np.float32), sample_rate=SAMPLE_RATE)
 
+    def _load_tinyasr(self) -> "_TinyAsrModel":
+        """Модель Телеграма: файлы с закреплённой ревизии GitHub по SHA-256, затем загрузка в tinyasr.dll."""
+        self._ensure_local_model_files(
+            TINYASR_MODEL_DIR,
+            TINYASR_REPO,
+            TINYASR_REVISION,
+            TINYASR_FILES,
+            url_template=TINYASR_URL_TEMPLATE,
+        )
+        with open(os.path.join(TINYASR_MODEL_DIR, TINYASR_ASR_FILE), "rb") as f:
+            asr_bytes = gzip.decompress(f.read())
+        with open(os.path.join(TINYASR_MODEL_DIR, TINYASR_VAD_FILE), "rb") as f:
+            vad_bytes = gzip.decompress(f.read())
+        return _TinyAsrModel(_tinyasr_dll_path(), asr_bytes, vad_bytes, LOCAL_ASR_THREADS, TINYASR_LANGS)
+
     def _load_local_model_on(self, device: str):
+        engine = self._local_engine
+        name = LOCAL_ENGINE_NAMES[engine]
         if not LOCAL_ASR_AVAILABLE:
-            self._finish_local_model_error("onnx-asr or numpy package is not installed")
+            self._finish_local_model_error("onnx-asr or numpy package is not installed", name)
             return
 
         started = time.perf_counter()
         try:
-            self._ensure_local_model_files(
-                LOCAL_MODEL_DIR,
-                LOCAL_MODEL_REPO,
-                LOCAL_MODEL_REVISION,
-                LOCAL_MODEL_FILES,
-            )
             session_options = self._local_session_options(gpu=False)
-            model, active_device = self._load_gigaam(device, session_options)
+            if engine == LOCAL_ENGINE_TINYASR:
+                model, active_device = self._load_tinyasr(), LOCAL_DEVICE_CPU
+                long_model = _TinyAsrLong(model)   # длинную запись движок делит сам
+            else:
+                self._ensure_local_model_files(
+                    LOCAL_MODEL_DIR,
+                    LOCAL_MODEL_REPO,
+                    LOCAL_MODEL_REVISION,
+                    LOCAL_MODEL_FILES,
+                )
+                model, active_device = self._load_gigaam(device, session_options)
+                long_model = None
 
-            long_model = None
+            # Silero VAD нужен обеим моделям: по нему режется живое распознавание во время записи,
+            # а у GigaAM ещё и длинная запись.
             vad_model = None
             try:
                 self._ensure_local_model_files(
@@ -1614,7 +2027,8 @@ class VoiceTyperApp:
                     providers=["CPUExecutionProvider"],
                     sess_options=session_options,
                 )
-                long_model = model.with_vad(vad_model, batch_size=1, **LOCAL_VAD_OPTIONS)
+                if long_model is None:
+                    long_model = model.with_vad(vad_model, batch_size=1, **LOCAL_VAD_OPTIONS)
             except Exception as e:
                 self._log("warn", f"Local VAD unavailable: {str(e)[:300]}")
 
@@ -1625,19 +2039,28 @@ class VoiceTyperApp:
                 self._local_vad_model = vad_model
                 self._local_long_model = long_model
                 self._local_loaded_device = device
+                self._local_loaded_engine = engine
                 self._local_state = "ready"
                 self._local_error = ""
                 self._local_ready.set()
 
             elapsed = time.perf_counter() - started
-            encoder = getattr(getattr(model, "asr", None), "_encoder", None)
-            encoder_providers = encoder.get_providers() if encoder is not None else "?"
-            self._log(
-                "info",
-                f"Local GigaAM ready in {elapsed:.2f}s, requested={device} active={active_device} "
-                f"encoder={encoder_providers}",
-            )
-            gpu_fallback = device == LOCAL_DEVICE_GPU and active_device != LOCAL_DEVICE_GPU
+            if engine == LOCAL_ENGINE_TINYASR:
+                self._log(
+                    "info",
+                    f"Local tinyasr ready in {elapsed:.2f}s, version={model.version} langs={TINYASR_LANGS} "
+                    f"threads={LOCAL_ASR_THREADS} revision={TINYASR_REVISION[:7]}",
+                )
+            else:
+                encoder = getattr(getattr(model, "asr", None), "_encoder", None)
+                encoder_providers = encoder.get_providers() if encoder is not None else "?"
+                self._log(
+                    "info",
+                    f"Local GigaAM ready in {elapsed:.2f}s, requested={device} active={active_device} "
+                    f"encoder={encoder_providers}",
+                )
+            gpu_fallback = (engine == LOCAL_ENGINE_GIGAAM and device == LOCAL_DEVICE_GPU
+                            and active_device != LOCAL_DEVICE_GPU)
             if not self._shutdown.is_set():
                 self._ui(lambda: (self._set_status("status_gpu_fallback", "#FF9800") if gpu_fallback
                                   else self._set_status("status_ready", "#4CAF50"))
@@ -1645,21 +2068,24 @@ class VoiceTyperApp:
         except Exception as e:
             with self._local_state_lock:
                 keep_previous = self._local_state == "ready"
+                same_engine = self._local_loaded_engine == engine
             if keep_previous:
-                # Не удалась только смена устройства: прежняя модель продолжает работать.
-                self._log("error", f"Local GigaAM reload on {device} failed, previous model kept: {str(e)[:300]}")
+                # Не удалась только смена модели или устройства: прежняя модель продолжает работать.
+                # Не загрузилась другая модель — статус ошибки: иначе диктовка молча шла бы прежней.
+                self._log("error", f"Local {name} reload on {device} failed, previous model kept: {str(e)[:300]}")
+                status, color = ("status_ready", "#4CAF50") if same_engine else ("status_model_error", "#F44336")
                 if not self._shutdown.is_set():
-                    self._ui(lambda: self._set_status("status_ready", "#4CAF50")
+                    self._ui(lambda: self._set_status(status, color)
                              if self._provider == LOCAL_PROVIDER else None)
                 return
-            self._finish_local_model_error(str(e))
+            self._finish_local_model_error(str(e), name)
 
-    def _finish_local_model_error(self, error: str):
+    def _finish_local_model_error(self, error: str, name: str = "GigaAM"):
         with self._local_state_lock:
             self._local_state = "failed"
             self._local_error = error[:500]
             self._local_ready.set()
-        self._log("error", f"Local GigaAM load failed: {error[:500]}")
+        self._log("error", f"Local {name} load failed: {error[:500]}")
         if not self._shutdown.is_set():
             self._ui(lambda: self._set_status("status_model_error", "#F44336")
                      if self._provider == LOCAL_PROVIDER else None)
@@ -1731,6 +2157,7 @@ class VoiceTyperApp:
         self._log("info", f"PTT start, target: {_get_window_title(self._user32, self._target_hwnd)}")
         self._key_held = True
         self.is_recording = True
+        self._record_until = None
         self.audio_frames = []
         self._record_thread = threading.Thread(
             target=self._record_loop,
@@ -1748,11 +2175,12 @@ class VoiceTyperApp:
         if key != self._hotkey_key or not self._key_held:
             return
         self._key_held = False
-        self.is_recording = False
+        # Запись не обрывается по клавише: поток микрофона дописывает хвост и сам выходит,
+        # статус «Обработка» он ставит сам; обработчик ждёт его завершения.
+        self._record_until = time.monotonic() + PTT_RELEASE_TAIL_SECONDS
         live, self._live = self._live, None
         if live is not None:
             live.stop.set()
-        self._ui(lambda: self._set_status("status_processing", "#FF9800"))
         threading.Thread(
             target=lambda: self._process_and_paste(wait_for_recording=True, live=live, lock_owned=True),
             name="VoiceTyperProcessing",
@@ -1867,10 +2295,15 @@ class VoiceTyperApp:
             while self.is_recording:
                 data = self.stream.read(CHUNK_SIZE, exception_on_overflow=False)
                 self.audio_frames.append(data)
+                until = self._record_until
+                if until is not None and time.monotonic() >= until:
+                    break
+            self._ui(lambda: self._set_status("status_processing", "#FF9800"))
         except Exception as e:
             self._ui(lambda: self._set_status("status_api_error", "#F44336"))
             self._log("error", f"Record: {e}")
         finally:
+            self.is_recording = False
             if self.stream:
                 try:
                     self.stream.stop_stream()
@@ -2113,8 +2546,12 @@ class VoiceTyperApp:
             self._ui(self._start_local_model_load)
         if self._local_state != "ready":
             self._local_ready.wait(timeout=LOCAL_MODEL_WAIT_SECONDS)
-        if self._local_state != "ready" or self._local_model is None:
-            self._log("warn", f"Local GigaAM unavailable, state={self._local_state}")
+        # Одна выборка под замком: короткий и длинный путь и имя в журнале — от одной загруженной модели.
+        with self._local_state_lock:
+            model, long_model = self._local_model, self._local_long_model
+            name = LOCAL_ENGINE_NAMES.get(self._local_loaded_engine, LOCAL_ENGINE_NAMES[LOCAL_ENGINE_GIGAAM])
+        if self._local_state != "ready" or model is None:
+            self._log("warn", f"Local {name} unavailable, state={self._local_state}")
             return None
 
         try:
@@ -2122,23 +2559,23 @@ class VoiceTyperApp:
             duration = waveform.size / SAMPLE_RATE
             started = time.perf_counter()
             if duration <= LOCAL_DIRECT_MAX_SECONDS:
-                text = self._local_model.recognize(waveform, sample_rate=SAMPLE_RATE)
+                text = model.recognize(waveform, sample_rate=SAMPLE_RATE)
                 segment_count = 1
             else:
-                if self._local_long_model is None:
+                if long_model is None:
                     self._log("warn", "Local VAD unavailable for long transcription")
                     return None
-                segments = list(self._local_long_model.recognize(waveform, sample_rate=SAMPLE_RATE))
+                segments = list(long_model.recognize(waveform, sample_rate=SAMPLE_RATE))
                 text = " ".join(segment.text.strip() for segment in segments if segment.text.strip())
                 segment_count = len(segments)
             elapsed = time.perf_counter() - started
             self._log(
                 "info",
-                f"Local GigaAM: audio={duration:.2f}s asr={elapsed:.2f}s segments={segment_count}",
+                f"Local {name}: audio={duration:.2f}s asr={elapsed:.2f}s segments={segment_count}",
             )
             return str(text).strip()
         except Exception as e:
-            self._log("error", f"Local GigaAM transcription failed: {str(e)[:500]}")
+            self._log("error", f"Local {name} transcription failed: {str(e)[:500]}")
             return None
 
     def _call_online_fallback(self, audio_bytes: bytes):
@@ -2286,92 +2723,21 @@ class VoiceTyperApp:
             lambda: self._set_status("status_ready", "#4CAF50", tray_state="idle")))
         return None
 
-    def _get_clipboard_text(self) -> str | None:
-        """Прочитать текст из clipboard через Win32 API (main thread)."""
-        kernel32 = ctypes.windll.kernel32
-        user32 = self._user32
-        # Retry: clipboard может быть заблокирован другим процессом
-        for retry in range(5):
-            try:
-                if not user32.OpenClipboard(0):
-                    time.sleep(0.05)
-                    continue
-                h = user32.GetClipboardData(CF_UNICODETEXT)
-                if not h:
-                    user32.CloseClipboard()
-                    return ""  # Clipboard открыт но пуст — возвращаем пустую строку
-                p = kernel32.GlobalLock(h)
-                if not p:
-                    user32.CloseClipboard()
-                    return ""
-                text = ctypes.wstring_at(p)
-                kernel32.GlobalUnlock(h)
-                user32.CloseClipboard()
-                return text
-            except Exception:
-                try:
-                    user32.CloseClipboard()
-                except Exception:
-                    pass
-                time.sleep(0.05)
-        # Win32 не смог — fallback на pyperclip
-        try:
-            return pyperclip.paste()
-        except Exception:
-            return None
-
-    def _restore_clipboard(self, text: str):
-        """Восстановить оригинальный текст в clipboard через Win32 API."""
-        kernel32 = ctypes.windll.kernel32
-        user32 = self._user32
-        try:
-            if not user32.OpenClipboard(0):
-                self._log("warn", "Restore clipboard: OpenClipboard failed")
-                return
-            user32.EmptyClipboard()
-            encoded = text.encode("utf-16-le") + b"\x00\x00"
-            h = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
-            if not h:
-                user32.CloseClipboard()
-                return
-            p = kernel32.GlobalLock(h)
-            if not p:
-                kernel32.GlobalFree(h)
-                user32.CloseClipboard()
-                return
-            ctypes.memmove(p, encoded, len(encoded))
-            kernel32.GlobalUnlock(h)
-            user32.SetClipboardData(CF_UNICODETEXT, h)
-            user32.CloseClipboard()
-            self._log("info", f"Clipboard restored: {len(text)} chars")
-        except Exception as e:
-            self._log("error", f"Restore clipboard failed: {e}")
-            try:
-                user32.CloseClipboard()
-            except Exception:
-                pass
+    # ------------------------------------------------------------------
+    # Вставка: диктовка набирается в окно как ввод с клавиатуры (SendInput, KEYEVENTF_UNICODE).
+    # Буфер обмена не используется вовсе: скопированное пользователем в нём не меняется
+    # (решение владельца 2026-10-06). Всё ниже работает только на главном потоке интерфейса.
+    # ------------------------------------------------------------------
 
     def _paste_pipeline(self, text, hwnd, on_done=None):
         user32 = self._user32
-        # Сохраняем оригинальный буфер обмена (None = clipboard пуст или не текст)
-        original_clipboard = self._get_clipboard_text()
-        self._log("info", f"Saved clipboard: {len(original_clipboard) if original_clipboard is not None else 'None'} chars")
-        try:
-            pyperclip.copy(text)
-            self._log("info", "Clipboard: OK")
-        except Exception as e:
-            self._log("error", f"Clipboard FAILED: {e}")
-            self._set_status("status_clipboard", "#F44336")
-            if on_done:
-                on_done()
-            return
 
         def send():
             try:
-                self._send_paste_keys(hwnd, original_clipboard, on_done)
+                self._type_text(text, on_done=on_done)
             except Exception as e:
-                self._log("error", f"Paste keys failed: {str(e)[:300]}")
-                self._set_status("status_clipboard", "#F44336")
+                self._log("error", f"Typing failed: {str(e)[:300]}")
+                self._set_status("status_insert_failed", "#F44336")
                 if on_done:
                     on_done()
 
@@ -2388,34 +2754,52 @@ class VoiceTyperApp:
                 self.root.after(150, send)
                 return
         else:
-            self._log("info", "No specific target, pasting to current foreground")
+            self._log("info", "No specific target, typing into current foreground")
 
         self.root.after(50, send)
 
-    def _send_paste_keys(self, hwnd, original_clipboard=None, on_done=None):
+    def _send_input(self, count, events, size) -> int:
+        return _send_input_fn()(count, events, size)
+
+    def _modifiers_down(self) -> bool:
+        get_state = self._user32.GetAsyncKeyState
+        return any(get_state(key) & 0x8000 for key in MODIFIER_KEYS)
+
+    def _type_text(self, text, on_done=None, waited_ms: int = 0):
+        # Зажатый Ctrl/Alt/Shift/Win превратил бы символы в сочетания: ждём отпускания, не дольше 2 с.
+        if waited_ms < MODIFIER_WAIT_MS and self._modifiers_down():
+            self.root.after(MODIFIER_POLL_MS,
+                            lambda: self._type_text(text, on_done, waited_ms + MODIFIER_POLL_MS))
+            return
+        if waited_ms >= MODIFIER_WAIT_MS:
+            self._log("warn", "Typing: modifier keys still held after 2 s, typing anyway")
         user32 = self._user32
         fg = user32.GetForegroundWindow()
-        fg_title = _get_window_title(user32, fg)
-        self._log("info", f"Sending Ctrl+V → '{fg_title}' (hwnd={fg})")
+        units = _typing_units(text)
+        self._log("info", f"Typing {len(units)} chars → '{_get_window_title(user32, fg)}' (hwnd={fg})")
+        self._type_chunks(_typing_chunks(units), 0, len(units), on_done)
 
-        user32.keybd_event(VK_CONTROL, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
-        user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-
-        self._log("info", "Ctrl+V sent")
-        # Восстанавливаем оригинальный буфер через 300ms (дать время Ctrl+V отработать)
-        def complete():
-            try:
-                if original_clipboard is not None:
-                    self._restore_clipboard(original_clipboard)
-            finally:
-                if on_done:
-                    on_done()
-        self.root.after(300, complete)
-        # Pasted — кратко показываем статус, затем Ready
-        self._set_status("status_pasted", "#4CAF50", tray_state="idle")
-        self.root.after(1500, lambda: self._set_status("status_ready", "#4CAF50", tray_state="idle"))
+    def _type_chunks(self, chunks, index, total, on_done):
+        if index >= len(chunks):
+            self._log("info", f"Typed {total} chars")
+            self._set_status("status_pasted", "#4CAF50", tray_state="idle")
+            self.root.after(1500, lambda: self._set_status("status_ready", "#4CAF50", tray_state="idle"))
+            if on_done:
+                self.root.after(50, on_done)
+            return
+        events = _unicode_inputs(chunks[index])
+        sent = self._send_input(len(events), events, ctypes.sizeof(_INPUT))
+        if sent != len(events):
+            error = ctypes.get_last_error()
+            typed = sum(len(chunk) for chunk in chunks[:index])
+            self._log("error", f"SendInput inserted {sent}/{len(events)} events after {typed} chars "
+                               f"(error {error}); text stays in History")
+            self._set_status("status_insert_failed", "#F44336")
+            if on_done:
+                on_done()
+            return
+        self.root.after(TYPE_CHUNK_GAP_MS,
+                        lambda: self._type_chunks(chunks, index + 1, total, on_done))
 
     def _cooldown_tick(self):
         remaining = self._cooldown_until - time.time()

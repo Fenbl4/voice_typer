@@ -4,3 +4,4 @@ dist/debug.log
 build/
 *.spec
 __pycache__/
+tinyasr.dll
